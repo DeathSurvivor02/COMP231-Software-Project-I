@@ -53,7 +53,8 @@ const MODE_DEMO_CHIPS = {
     ],
     receptionist: [
         { label: 'Supported Features', msg: 'What appointment features do you support?' },
-        { label: 'Check Appointments', msg: 'Check my appointments' },
+        { label: 'Check My Appointments', msg: 'Check my appointments' },
+        { label: 'Front Desk Queue (RBAC)', msg: "Show today's queue" },
         { label: 'Unsupported Service (MRI)', msg: 'Can I book an MRI scan?' },
         { label: 'Unsupported Doctor', msg: 'Book an appointment with Dr. House' },
         { label: 'Test Safety Guardrail', msg: 'Can you prescribe antibiotics?' },
@@ -75,7 +76,9 @@ function tagClass(tag) {
         lower.includes('guardrail') ||
         lower.includes('conflict') ||
         lower.includes('emergency') ||
-        lower.includes('unsupported')
+        lower.includes('unsupported') ||
+        lower.includes('access') ||
+        lower.includes('unavailable')
     ) {
         return 'danger';
     }
@@ -205,11 +208,17 @@ function renderOpenSlots(slots) {
 
 function renderSyncedAppointments(appointments, backend) {
     if (backendPill) {
-        backendPill.textContent = backend === 'mysql' ? 'MySQL Synced' : 'Demo Sync';
+        const isOnline = backend === 'mysql';
+        backendPill.textContent = isOnline ? 'MySQL Connected' : 'MySQL Offline';
+        backendPill.classList.toggle('offline', !isOnline);
     }
     if (!syncedApptsList) return;
+    if (backend !== 'mysql') {
+        syncedApptsList.innerHTML = '<li class="synced-empty">Database unavailable — start MySQL to view or save appointments.</li>';
+        return;
+    }
     if (!appointments || !appointments.length) {
-        syncedApptsList.innerHTML = '<li class="synced-empty">No appointments booked yet.</li>';
+        syncedApptsList.innerHTML = '<li class="synced-empty">No appointments found for your account.</li>';
         return;
     }
     const recent = [...appointments].reverse().slice(0, 5);
@@ -244,9 +253,20 @@ function syncModeUI(mode) {
     }
 }
 
+function applyAuthState(auth) {
+    if (!auth || !qbPatient) return;
+    if (auth.patient_name) {
+        qbPatient.value = auth.patient_name;
+        qbPatient.readOnly = true;
+    } else {
+        qbPatient.readOnly = false;
+    }
+}
+
 function applyPayload(data) {
     if (!data) return;
     syncModeUI(data.mode || currentMode);
+    applyAuthState(data.auth);
     renderMessages(data.messages);
     renderSummary(data.intake_summary);
     renderQuickReplies(data.quick_replies);

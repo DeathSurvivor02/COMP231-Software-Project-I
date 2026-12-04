@@ -8,14 +8,15 @@
 #     intake questions, response handling, input validation, and
 #     strict medical governance (no diagnosis/prescriptions).
 #   - Iteration 2 (Story 4 — AI Receptionist Integration):
-#     * Connects directly with Nick's MySQL appointments module
+#     * Persists all appointments strictly via Nick's MySQL module
 #       (appointments.get_db_connection / scribeflow_db.appointments)
-#       with graceful in-memory fallback when MySQL is unavailable.
+#       and returns an explicit error if MySQL is unavailable
+#       (never confirms unsaved in-memory appointments).
+#     * Enforces patient-level appointment isolation and restricts
+#       the clinic-wide Front Desk queue to authorized staff roles.
 #     * Provides accurate answers about supported appointment
-#       features, clinic FAQs, open slots, and scheduled bookings.
-#     * Handles unsupported requests explicitly (emergencies,
-#       unsupported procedures/doctors, billing/records, closed
-#       hours, and off-topic queries) without misleading output.
+#       features, clinic FAQs, open slots, and scheduled bookings,
+#       while explicitly handling unsupported requests.
 # ============================================================
 
 from datetime import datetime, timedelta
@@ -24,18 +25,16 @@ from uuid import uuid4
 from flask import Blueprint, jsonify, request, session
 
 import appointments as appointments_store
+import patient_intake as patient_intake_store
 
 intake_bot_bp = Blueprint("intake_bot", __name__)
 
-# In-memory store for bot sessions and finalized clinical intake summaries
+# In-memory store for chat sessions and finalized intake summaries
 _sessions = {}
 _intake_records = []
 _next_intake_id = [1]
 
-# Graceful fallback appointment store used only if MySQL is unreachable
-# or during isolated unit tests without a running local MySQL server.
-_fallback_appointments = []
-_fallback_next_id = [1]
+STAFF_ROLES = {"admin", "clinician", "frontdesk", "front_desk", "receptionist", "staff"}
 
 INTAKE_STEPS = [
     "patient_name",
@@ -109,13 +108,14 @@ SUPPORTED_FEATURES_SUMMARY = (
     "1. Check clinician availability & open slots (Dr. Chen — General, "
     "Dr. Patel — Cardiology, Dr. Rivera — Neurology).\n"
     "2. Book in-clinic consultations (Mon–Fri 8:00 AM–6:00 PM, Sat 9:00 AM–2:00 PM).\n"
-    "3. Check your scheduled appointments or today's Front Desk queue.\n"
-    "4. Reschedule or cancel an existing scheduled appointment (e.g., 'cancel #1' "
+    "3. Check your own scheduled appointments (clinic-wide Front Desk queue "
+    "lookup is restricted to authorized clinic staff).\n"
+    "4. Reschedule or cancel your own scheduled appointment (e.g., 'cancel #1' "
     "or 'reschedule #1 to tomorrow at 2:00 PM').\n"
     "5. Answer routine clinic FAQs (hours, location, parking, arrival policy).\n\n"
-    "Unsupported requests: medical advice/diagnoses, prescription refills, "
-    "emergencies (call 911), surgeries/imaging/labs/telehealth, billing or "
-    "insurance claims, and clinical record downloads."
+    "Unsupported requests: viewing/modifying another patient's bookings, "
+    "medical advice/diagnoses, prescription refills, emergencies (call 911), "
+    "surgeries/imaging/labs/telehealth, billing/insurance claims, and record exports."
 )
 
 MEDICAL_ADVICE_PATTERNS = [
@@ -275,8 +275,16 @@ def _validate_appointment_datetime(dt):
 
 
 # ============================================================
-# INTEGRATION BRIDGE WITH NICK'S APPOINTMENTS MODULE
+# STRICT MYSQL APPOINTMENT PERSISTENCE (NO SILENT FALLBACK)
 # ============================================================
+
+def _db_unavailable_msg():
+    return (
+        "Unable to connect to the clinic appointment database (MySQL). "
+        "No appointment changes were saved. Please try again when MySQL is running "
+        "or contact Front Desk staff."
+    )
+
 
 def _normalize_appt_row(row):
     dt = _parse_any_datetime(row.get("datetime"))
@@ -291,253 +299,297 @@ def _normalize_appt_row(row):
 
 
 def _fetch_appointments():
-    """Read appointments from Nick's MySQL database (with legacy/fallback support)."""
-    if hasattr(appointments_store, "_appointments"):
-        rows = [_normalize_appt_row(a) for a in appointments_store._appointments]
-        return rows, "legacy_memory"
+    """Read appointments strictly from Nick's MySQL database."""
+    if not hasattr(appointments_store, "get_db_connection"):
+        return None, "mysql_unavailable"
 
-    if hasattr(appointments_store, "get_db_connection"):
-        conn = None
-        cursor = None
-        try:
-            conn = appointments_store.get_db_connection()
-            cursor = conn.cursor(dictionary=True)
-            cursor.execute("SELECT id, patient_name, clinician, datetime, reason, status FROM appointments ORDER BY id")
-            rows = [_normalize_appt_row(r) for r in cursor.fetchall()]
-            return rows, "mysql"
-        except Exception:
-            pass
-        finally:
-            if cursor is not None:
-                try:
-                    cursor.close()
-                except Exception:
-                    pass
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-
-    return [_normalize_appt_row(a) for a in _fallback_appointments], "fallback_memory"
+    conn = None
+    cursor = None
+    try:
+        conn = appointments_store.get_db_connection()
+        cursor = conn.cursor(dictionary=True)
+        cursor.execute(
+            "SELECT id, patient_name, clinician, datetime, reason, status "
+            "FROM appointments ORDER BY id"
+        )
+        rows = [_normalize_appt_row(r) for r in cursor.fetchall()]
+        return rows, "mysql"
+    except Exception:
+        return None, "mysql_unavailable"
+    finally:
+        if cursor is not None:
+            try:
+                cursor.close()
+            except Exception:
+                pass
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def _insert_appointment(patient_name, clinician, dt, reason):
-    """Insert a scheduled appointment into Nick's MySQL database (or fallback)."""
+    """Insert a scheduled appointment strictly into Nick's MySQL database."""
+    if not hasattr(appointments_store, "get_db_connection"):
+        return None, _db_unavailable_msg(), 503, "mysql_unavailable"
+
     db_dt_str = _normalize_storage_datetime(dt)
-
-    if hasattr(appointments_store, "_appointments"):
-        for a in appointments_store._appointments:
-            existing_dt = _parse_any_datetime(a.get("datetime"))
-            if (
-                a["clinician"].lower() == clinician.lower()
-                and existing_dt
-                and _normalize_storage_datetime(existing_dt) == db_dt_str
-                and a["status"] == "scheduled"
-            ):
-                return None, f"{clinician} is already booked at that time. Please pick another slot.", 409, "legacy_memory"
-
-        appt = {
-            "id": appointments_store._next_id[0],
-            "patient_name": patient_name,
-            "clinician": clinician,
-            "datetime": db_dt_str,
-            "reason": reason,
-            "status": "scheduled",
-        }
-        appointments_store._next_id[0] += 1
-        appointments_store._appointments.append(appt)
-        return _normalize_appt_row(appt), "", 201, "legacy_memory"
-
-    if hasattr(appointments_store, "get_db_connection"):
-        conn = None
-        cursor = None
-        try:
-            conn = appointments_store.get_db_connection()
-            cursor = conn.cursor(dictionary=True)
-            cursor.execute(
-                'SELECT id FROM appointments WHERE LOWER(clinician) = LOWER(%s) AND datetime = %s AND status = "scheduled"',
-                (clinician, db_dt_str),
+    conn = None
+    cursor = None
+    try:
+        conn = appointments_store.get_db_connection()
+        cursor = conn.cursor(dictionary=True)
+        cursor.execute(
+            "SELECT id FROM appointments "
+            "WHERE LOWER(clinician) = LOWER(%s) AND datetime = %s AND status = 'scheduled'",
+            (clinician, db_dt_str),
+        )
+        if cursor.fetchone():
+            return (
+                None,
+                f"{clinician} is already booked at that time. Please pick another slot.",
+                409,
+                "mysql",
             )
-            if cursor.fetchone():
-                return None, f"{clinician} is already booked at that time. Please pick another slot.", 409, "mysql"
 
-            cursor.execute(
-                "INSERT INTO appointments (patient_name, clinician, datetime, reason, status) VALUES (%s, %s, %s, %s, %s)",
-                (patient_name, clinician, db_dt_str, reason, "scheduled"),
-            )
-            conn.commit()
-            new_id = cursor.lastrowid
-            cursor.execute("SELECT id, patient_name, clinician, datetime, reason, status FROM appointments WHERE id = %s", (new_id,))
-            row = cursor.fetchone()
-            return _normalize_appt_row(row), "", 201, "mysql"
-        except Exception:
-            pass
-        finally:
-            if cursor is not None:
-                try:
-                    cursor.close()
-                except Exception:
-                    pass
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-
-    for a in _fallback_appointments:
-        existing_dt = _parse_any_datetime(a.get("datetime"))
-        if (
-            a["clinician"].lower() == clinician.lower()
-            and existing_dt
-            and _normalize_storage_datetime(existing_dt) == db_dt_str
-            and a["status"] == "scheduled"
-        ):
-            return None, f"{clinician} is already booked at that time. Please pick another slot.", 409, "fallback_memory"
-
-    appt = {
-        "id": _fallback_next_id[0],
-        "patient_name": patient_name,
-        "clinician": clinician,
-        "datetime": db_dt_str,
-        "reason": reason,
-        "status": "scheduled",
-    }
-    _fallback_next_id[0] += 1
-    _fallback_appointments.append(appt)
-    return _normalize_appt_row(appt), "", 201, "fallback_memory"
+        cursor.execute(
+            "INSERT INTO appointments (patient_name, clinician, datetime, reason, status) "
+            "VALUES (%s, %s, %s, %s, %s)",
+            (patient_name, clinician, db_dt_str, reason, "scheduled"),
+        )
+        conn.commit()
+        new_id = cursor.lastrowid
+        cursor.execute(
+            "SELECT id, patient_name, clinician, datetime, reason, status "
+            "FROM appointments WHERE id = %s",
+            (new_id,),
+        )
+        row = cursor.fetchone()
+        return _normalize_appt_row(row), "", 201, "mysql"
+    except Exception:
+        return None, _db_unavailable_msg(), 503, "mysql_unavailable"
+    finally:
+        if cursor is not None:
+            try:
+                cursor.close()
+            except Exception:
+                pass
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def _update_appointment_datetime(appt_id, new_dt):
-    """Reschedule an existing appointment in Nick's MySQL store (or fallback)."""
+    """Reschedule an existing appointment strictly in Nick's MySQL database."""
+    if not hasattr(appointments_store, "get_db_connection"):
+        return None, _db_unavailable_msg(), 503, "mysql_unavailable"
+
     db_dt_str = _normalize_storage_datetime(new_dt)
-
-    if hasattr(appointments_store, "_appointments"):
-        target = next((a for a in appointments_store._appointments if a["id"] == appt_id), None)
+    conn = None
+    cursor = None
+    try:
+        conn = appointments_store.get_db_connection()
+        cursor = conn.cursor(dictionary=True)
+        cursor.execute(
+            "SELECT id, patient_name, clinician, datetime, reason, status "
+            "FROM appointments WHERE id = %s",
+            (appt_id,),
+        )
+        target = cursor.fetchone()
         if not target:
-            return None, "Appointment not found.", 404, "legacy_memory"
+            return None, "Appointment not found.", 404, "mysql"
         if target["status"] == "cancelled":
-            return None, "Cannot reschedule a cancelled appointment.", 409, "legacy_memory"
-        for other in appointments_store._appointments:
-            other_dt = _parse_any_datetime(other.get("datetime"))
-            if (
-                other["id"] != appt_id
-                and other["clinician"].lower() == target["clinician"].lower()
-                and other_dt
-                and _normalize_storage_datetime(other_dt) == db_dt_str
-                and other["status"] == "scheduled"
-            ):
-                return None, f"{target['clinician']} already has another booking at that time.", 409, "legacy_memory"
-        target["datetime"] = db_dt_str
-        return _normalize_appt_row(target), "", 200, "legacy_memory"
+            return None, "Cannot reschedule a cancelled appointment.", 409, "mysql"
 
-    if hasattr(appointments_store, "get_db_connection"):
-        conn = None
-        cursor = None
-        try:
-            conn = appointments_store.get_db_connection()
-            cursor = conn.cursor(dictionary=True)
-            cursor.execute("SELECT id, patient_name, clinician, datetime, reason, status FROM appointments WHERE id = %s", (appt_id,))
-            target = cursor.fetchone()
-            if not target:
-                return None, "Appointment not found.", 404, "mysql"
-            if target["status"] == "cancelled":
-                return None, "Cannot reschedule a cancelled appointment.", 409, "mysql"
-
-            cursor.execute(
-                'SELECT id FROM appointments WHERE id <> %s AND LOWER(clinician) = LOWER(%s) AND datetime = %s AND status = "scheduled"',
-                (appt_id, target["clinician"], db_dt_str),
+        cursor.execute(
+            "SELECT id FROM appointments "
+            "WHERE id <> %s AND LOWER(clinician) = LOWER(%s) AND datetime = %s AND status = 'scheduled'",
+            (appt_id, target["clinician"], db_dt_str),
+        )
+        if cursor.fetchone():
+            return (
+                None,
+                f"{target['clinician']} already has another booking at that time.",
+                409,
+                "mysql",
             )
-            if cursor.fetchone():
-                return None, f"{target['clinician']} already has another booking at that time.", 409, "mysql"
 
-            cursor.execute("UPDATE appointments SET datetime = %s WHERE id = %s", (db_dt_str, appt_id))
-            conn.commit()
-            cursor.execute("SELECT id, patient_name, clinician, datetime, reason, status FROM appointments WHERE id = %s", (appt_id,))
-            updated = cursor.fetchone()
-            return _normalize_appt_row(updated), "", 200, "mysql"
-        except Exception:
-            pass
-        finally:
-            if cursor is not None:
-                try:
-                    cursor.close()
-                except Exception:
-                    pass
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-
-    target = next((a for a in _fallback_appointments if a["id"] == appt_id), None)
-    if not target:
-        return None, "Appointment not found.", 404, "fallback_memory"
-    if target["status"] == "cancelled":
-        return None, "Cannot reschedule a cancelled appointment.", 409, "fallback_memory"
-    for other in _fallback_appointments:
-        other_dt = _parse_any_datetime(other.get("datetime"))
-        if (
-            other["id"] != appt_id
-            and other["clinician"].lower() == target["clinician"].lower()
-            and other_dt
-            and _normalize_storage_datetime(other_dt) == db_dt_str
-            and other["status"] == "scheduled"
-        ):
-            return None, f"{target['clinician']} already has another booking at that time.", 409, "fallback_memory"
-    target["datetime"] = db_dt_str
-    return _normalize_appt_row(target), "", 200, "fallback_memory"
+        cursor.execute("UPDATE appointments SET datetime = %s WHERE id = %s", (db_dt_str, appt_id))
+        conn.commit()
+        cursor.execute(
+            "SELECT id, patient_name, clinician, datetime, reason, status "
+            "FROM appointments WHERE id = %s",
+            (appt_id,),
+        )
+        updated = cursor.fetchone()
+        return _normalize_appt_row(updated), "", 200, "mysql"
+    except Exception:
+        return None, _db_unavailable_msg(), 503, "mysql_unavailable"
+    finally:
+        if cursor is not None:
+            try:
+                cursor.close()
+            except Exception:
+                pass
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def _cancel_appointment_record(appt_id):
-    """Cancel an appointment in Nick's MySQL store (or fallback)."""
-    if hasattr(appointments_store, "_appointments"):
-        target = next((a for a in appointments_store._appointments if a["id"] == appt_id), None)
+    """Cancel an appointment strictly in Nick's MySQL database."""
+    if not hasattr(appointments_store, "get_db_connection"):
+        return None, _db_unavailable_msg(), 503, "mysql_unavailable"
+
+    conn = None
+    cursor = None
+    try:
+        conn = appointments_store.get_db_connection()
+        cursor = conn.cursor(dictionary=True)
+        cursor.execute(
+            "SELECT id, patient_name, clinician, datetime, reason, status "
+            "FROM appointments WHERE id = %s",
+            (appt_id,),
+        )
+        target = cursor.fetchone()
         if not target:
-            return None, "Appointment not found.", 404, "legacy_memory"
+            return None, "Appointment not found.", 404, "mysql"
         if target["status"] == "cancelled":
-            return None, f"Appointment #{appt_id} is already cancelled.", 409, "legacy_memory"
-        target["status"] = "cancelled"
-        return _normalize_appt_row(target), "", 200, "legacy_memory"
+            return None, f"Appointment #{appt_id} is already cancelled.", 409, "mysql"
 
-    if hasattr(appointments_store, "get_db_connection"):
-        conn = None
-        cursor = None
+        cursor.execute("UPDATE appointments SET status = 'cancelled' WHERE id = %s", (appt_id,))
+        conn.commit()
+        cursor.execute(
+            "SELECT id, patient_name, clinician, datetime, reason, status "
+            "FROM appointments WHERE id = %s",
+            (appt_id,),
+        )
+        updated = cursor.fetchone()
+        return _normalize_appt_row(updated), "", 200, "mysql"
+    except Exception:
+        return None, _db_unavailable_msg(), 503, "mysql_unavailable"
+    finally:
+        if cursor is not None:
+            try:
+                cursor.close()
+            except Exception:
+                pass
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+# ============================================================
+# ROLE-BASED ACCESS & PATIENT ISOLATION HELPERS
+# ============================================================
+
+def _get_auth_context():
+    """Resolve current user's Flask session role and patient identity."""
+    role = None
+    user_id = None
+    try:
+        role = session.get("role")
+        user_id = session.get("user_id")
+    except RuntimeError:
+        pass
+
+    role_norm = str(role).lower().strip() if role else ""
+    if role_norm in STAFF_ROLES:
+        return {
+            "role": role_norm,
+            "user_id": user_id,
+            "is_staff": True,
+            "is_authenticated_patient": False,
+            "patient_name": "",
+        }
+
+    if role_norm == "patient" and user_id is not None:
+        patient_name = ""
         try:
-            conn = appointments_store.get_db_connection()
-            cursor = conn.cursor(dictionary=True)
-            cursor.execute("SELECT id, patient_name, clinician, datetime, reason, status FROM appointments WHERE id = %s", (appt_id,))
-            target = cursor.fetchone()
-            if not target:
-                return None, "Appointment not found.", 404, "mysql"
-            if target["status"] == "cancelled":
-                return None, f"Appointment #{appt_id} is already cancelled.", 409, "mysql"
-            cursor.execute('UPDATE appointments SET status = "cancelled" WHERE id = %s', (appt_id,))
-            conn.commit()
-            cursor.execute("SELECT id, patient_name, clinician, datetime, reason, status FROM appointments WHERE id = %s", (appt_id,))
-            updated = cursor.fetchone()
-            return _normalize_appt_row(updated), "", 200, "mysql"
-        except Exception:
+            patient = patient_intake_store.find_patient_by_id(int(user_id))
+            if patient:
+                patient_name = f"{patient['first_name']} {patient['last_name']}".strip()
+        except (TypeError, ValueError):
             pass
-        finally:
-            if cursor is not None:
-                try:
-                    cursor.close()
-                except Exception:
-                    pass
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+        if not patient_name:
+            patient_name = f"Patient #{user_id}"
+        return {
+            "role": "patient",
+            "user_id": user_id,
+            "is_staff": False,
+            "is_authenticated_patient": True,
+            "patient_name": patient_name,
+        }
 
-    target = next((a for a in _fallback_appointments if a["id"] == appt_id), None)
-    if not target:
-        return None, "Appointment not found.", 404, "fallback_memory"
-    if target["status"] == "cancelled":
-        return None, f"Appointment #{appt_id} is already cancelled.", 409, "fallback_memory"
-    target["status"] = "cancelled"
-    return _normalize_appt_row(target), "", 200, "fallback_memory"
+    return {
+        "role": "anonymous",
+        "user_id": None,
+        "is_staff": False,
+        "is_authenticated_patient": False,
+        "patient_name": "",
+    }
+
+
+def _can_access_appointment(appt, state, auth):
+    if auth["is_staff"]:
+        return True
+    if auth["is_authenticated_patient"]:
+        return appt["patient_name"].strip().lower() == auth["patient_name"].lower()
+    return appt["id"] in state["owned_appointment_ids"]
+
+
+def _visible_appointments_for_caller(all_appts, state, auth):
+    if not all_appts:
+        return []
+    if auth["is_staff"]:
+        return list(all_appts)
+    return [a for a in all_appts if _can_access_appointment(a, state, auth)]
+
+
+def _check_booking_identity(requested_name, state, auth):
+    """Ensure patients cannot book appointments under another patient's name."""
+    cleaned = (requested_name or "").strip()
+    if auth["is_staff"]:
+        return True, cleaned, ""
+
+    if auth["is_authenticated_patient"]:
+        own_name = auth["patient_name"]
+        if cleaned and cleaned.lower() != own_name.lower():
+            return (
+                False,
+                "",
+                f"Access Denied: You can only book appointments for your own account ({own_name}).",
+            )
+        return True, own_name, ""
+
+    bound_name = state.get("bound_patient_name", "")
+    if bound_name and cleaned and cleaned.lower() != bound_name.lower():
+        return (
+            False,
+            "",
+            f"Access Denied: This session is bound to {bound_name}. "
+            "You cannot book appointments for another patient.",
+        )
+    return True, cleaned, ""
+
+
+def _mentions_other_patient(text, all_appts, state, auth):
+    """Return True if a non-staff user explicitly names another patient in the DB."""
+    if auth["is_staff"] or not all_appts:
+        return False
+    lowered = text.lower()
+    for appt in all_appts:
+        pname = appt["patient_name"].strip()
+        if pname and pname.lower() in lowered and not _can_access_appointment(appt, state, auth):
+            return True
+    return False
 
 
 # ============================================================
@@ -565,6 +617,8 @@ def _new_session_state():
             "datetime": "",
             "reason": "",
         },
+        "owned_appointment_ids": [],
+        "bound_patient_name": "",
         "last_receipt": None,
         "messages": [
             {
@@ -763,8 +817,18 @@ def _save_intake_record(state):
 # SCHEDULING, SLOTS & RECEPTIONIST LOGIC
 # ============================================================
 
-def _available_slots(clinician_filter=None, preloaded_appts=None):
-    """Return upcoming clinic slots respecting operating hours & booked DB slots."""
+def _available_slots(clinician_filter=None, preloaded_appts=None, backend_hint=None):
+    """Return upcoming clinic slots respecting operating hours & MySQL bookings."""
+    if backend_hint == "mysql_unavailable":
+        return []
+
+    if preloaded_appts is None:
+        all_appts, backend = _fetch_appointments()
+        if all_appts is None or backend == "mysql_unavailable":
+            return []
+    else:
+        all_appts = preloaded_appts
+
     now = datetime.now()
     clinicians = (
         [c["name"] for c in CLINIC_CLINICIANS if c["name"].lower() == clinician_filter.lower()]
@@ -774,7 +838,6 @@ def _available_slots(clinician_filter=None, preloaded_appts=None):
     if not clinicians:
         clinicians = [c["name"] for c in CLINIC_CLINICIANS]
 
-    all_appts = preloaded_appts if preloaded_appts is not None else _fetch_appointments()[0]
     booked = set()
     for a in all_appts:
         if a["status"] == "scheduled":
@@ -783,7 +846,7 @@ def _available_slots(clinician_filter=None, preloaded_appts=None):
                 booked.add((a["clinician"].lower(), _normalize_storage_datetime(dt_obj)))
 
     slots = []
-    for offset in range(1, 8):
+    for offset in range(0, 8):
         day = (now + timedelta(days=offset)).date()
         weekday = day.weekday()
         if weekday == 6:  # Sunday closed
@@ -793,6 +856,8 @@ def _available_slots(clinician_filter=None, preloaded_appts=None):
         for clinician in clinicians:
             for hour, minute in times:
                 slot_dt = datetime(day.year, day.month, day.day, hour, minute)
+                if slot_dt <= now + timedelta(minutes=15):
+                    continue
                 storage_dt = _normalize_storage_datetime(slot_dt)
                 if (clinician.lower(), storage_dt) not in booked:
                     label = slot_dt.strftime("%a %b %d at %I:%M %p").replace(" 0", " ")
@@ -974,20 +1039,20 @@ def _detect_appointment_howto(text):
 
     if "cancel" in lowered and "reschedule" in lowered:
         return (
-            "You can reschedule or cancel an existing appointment at least 24 hours "
+            "You can reschedule or cancel your own appointment at least 24 hours "
             "in advance free of charge. Reply 'reschedule #<id> to <date/time>' "
             "(for example, 'reschedule #1 to tomorrow at 2:00 PM') or 'cancel #<id>' "
             "and it updates in the Front Desk queue right away."
         )
     if "cancel" in lowered:
         return (
-            "To cancel an appointment, reply with 'cancel #<id>' or 'cancel <patient name>' "
-            "(for example, 'cancel #1'). Cancellations made at least 24 hours in advance "
-            "are free of charge and immediately sync with the Front Desk queue."
+            "To cancel your appointment, reply with 'cancel #<id>' (for example, 'cancel #1'). "
+            "Cancellations made at least 24 hours in advance are free of charge and "
+            "immediately sync with the Front Desk queue."
         )
     if "reschedule" in lowered:
         return (
-            "To reschedule an appointment, reply with 'reschedule #<id> to <new date/time>' "
+            "To reschedule your appointment, reply with 'reschedule #<id> to <new date/time>' "
             "(for example, 'reschedule #1 to tomorrow at 2:00 PM'). Rescheduling is "
             "supported during clinic hours (Mon–Fri 8 AM–6 PM, Sat 9 AM–2 PM) when the "
             "clinician has no conflict."
@@ -1017,16 +1082,32 @@ def _detect_faq(text):
     return ""
 
 
+def _is_front_desk_queue_query(text):
+    lowered = text.lower()
+    return any(phrase in lowered for phrase in (
+        "today's queue",
+        "todays queue",
+        "front desk queue",
+        "frontdesk queue",
+        "clinic queue",
+        "show queue",
+        "view queue",
+        "appointment queue",
+    ))
+
+
 def _is_appointment_lookup(text):
     lowered = text.lower()
+    if _is_front_desk_queue_query(lowered):
+        return True
     if any(action in lowered for action in ("book", "schedule", "cancel", "reschedule")):
         if not any(q in lowered for q in ("check", "view", "list", "show", "my appointments", "queue", "status", "do i have")):
             return False
     return any(k in lowered for k in (
         "my appointment", "check appointment", "view appointment",
         "list appointment", "show appointment", "scheduled appointment",
-        "appointment status", "do i have an appointment",
-        "today's queue", "todays queue", "front desk queue", "check #",
+        "appointment status", "do i have an appointment", "check #",
+        "appointments for ",
     ))
 
 
@@ -1092,13 +1173,14 @@ def _handle_intake_message(state, text):
                 True,
                 "Receptionist Ready",
                 True,
+                False,
             )
         if "new intake" in lowered or "reset" in lowered:
             fresh = _new_session_state()
             fresh["messages"] = []
             state.clear()
             state.update(fresh)
-            return INTAKE_PROMPTS["patient_name"], True, "Guided Intake", True
+            return INTAKE_PROMPTS["patient_name"], True, "Guided Intake", True, False
         return (
             "Your pre-visit intake summary is already complete and ready for "
             "your clinician. Click 'New Conversation' to reset or switch to "
@@ -1106,13 +1188,17 @@ def _handle_intake_message(state, text):
             True,
             "Completed",
             True,
+            False,
         )
 
     valid, cleaned_value, error_msg = _validate_intake_input(step, text)
     if not valid:
-        return error_msg, False, "Validation Prompt", True
+        return error_msg, False, "Validation Prompt", True, False
 
     state["intake_data"][step] = cleaned_value
+    if step == "patient_name" and not state.get("bound_patient_name"):
+        state["bound_patient_name"] = cleaned_value
+
     next_index = INTAKE_STEPS.index(step) + 1
     next_step = INTAKE_STEPS[next_index]
     state["intake_step"] = next_step
@@ -1125,13 +1211,13 @@ def _handle_intake_message(state, text):
             f"panel for your clinician to review. You can also switch to AI Receptionist "
             f"if you need to book or manage an appointment."
         )
-        return reply, True, "Intake Complete", True
+        return reply, True, "Intake Complete", True, False
 
     prompt = INTAKE_PROMPTS[next_step].format(**state["intake_data"])
-    return prompt, True, "Guided Intake", True
+    return prompt, True, "Guided Intake", True, False
 
 
-def _handle_receptionist_booking_flow(state, text):
+def _handle_receptionist_booking_flow(state, text, auth):
     draft = state["booking_draft"]
     lowered = text.lower()
 
@@ -1144,12 +1230,16 @@ def _handle_receptionist_booking_flow(state, text):
             "datetime": "",
             "reason": "",
         })
-        return "No problem — I've exited the booking flow. How else can I help?", True, "Receptionist", True
+        return "No problem — I've exited the booking flow. How else can I help?", True, "Receptionist", True, False
 
     if draft["step"] == "patient_name":
         if _looks_like_gibberish(text) or lowered in VAGUE_NON_ANSWERS or re.search(r"\d", text):
-            return "Please enter the patient's full name (e.g., 'Sarah Jenkins').", False, "Validation Prompt", True
-        draft["patient_name"] = text.title() if text.islower() else text.strip()
+            return "Please enter the patient's full name (e.g., 'Sarah Jenkins').", False, "Validation Prompt", True, False
+        candidate_name = text.title() if text.islower() else text.strip()
+        allowed, resolved_name, auth_err = _check_booking_identity(candidate_name, state, auth)
+        if not allowed:
+            return auth_err, False, "Access Denied", False, True
+        draft["patient_name"] = resolved_name
         if not draft["clinician"]:
             draft["step"] = "clinician"
             return (
@@ -1158,9 +1248,13 @@ def _handle_receptionist_booking_flow(state, text):
                 True,
                 "Booking",
                 True,
+                False,
             )
         draft["step"] = "datetime"
         slots = _available_slots(draft["clinician"])
+        if not slots:
+            draft.update({"active": False, "step": None, "patient_name": "", "clinician": "", "datetime": "", "reason": ""})
+            return _db_unavailable_msg(), False, "Database Unavailable", True, False
         slot_preview = ", ".join(s["label"].split(" — ")[1] for s in slots[:3])
         return (
             f"Which date and time works best with {draft['clinician']}? "
@@ -1168,12 +1262,13 @@ def _handle_receptionist_booking_flow(state, text):
             True,
             "Booking",
             True,
+            False,
         )
 
     if draft["step"] == "clinician":
         unsupported_msg = _detect_unsupported_request(text)
         if unsupported_msg:
-            return unsupported_msg, False, "Unsupported Request", False
+            return unsupported_msg, False, "Unsupported Request", False, False
         clinician = _match_clinician(text)
         if not clinician:
             return (
@@ -1182,10 +1277,14 @@ def _handle_receptionist_booking_flow(state, text):
                 False,
                 "Unsupported Request",
                 False,
+                False,
             )
         draft["clinician"] = clinician
         draft["step"] = "datetime"
         slots = _available_slots(clinician)
+        if not slots:
+            draft.update({"active": False, "step": None, "patient_name": "", "clinician": "", "datetime": "", "reason": ""})
+            return _db_unavailable_msg(), False, "Database Unavailable", True, False
         slot_preview = ", ".join(s["label"].split(" — ")[1] for s in slots[:3])
         return (
             f"Great, {clinician}. What date and time would you like? "
@@ -1193,6 +1292,7 @@ def _handle_receptionist_booking_flow(state, text):
             True,
             "Booking",
             True,
+            False,
         )
 
     if draft["step"] == "datetime":
@@ -1205,21 +1305,22 @@ def _handle_receptionist_booking_flow(state, text):
                 False,
                 "Validation Prompt",
                 True,
+                False,
             )
         parsed_dt = _parse_any_datetime(dt_iso)
         hours_err = _validate_appointment_datetime(parsed_dt)
         if hours_err:
-            return hours_err, False, "Unsupported Request", False
+            return hours_err, False, "Unsupported Request", False, False
         draft["datetime"] = dt_iso
         draft["step"] = "reason"
-        return "What is the brief reason for the visit? (Or say 'routine checkup'.)", True, "Booking", True
+        return "What is the brief reason for the visit? (Or say 'routine checkup'.)", True, "Booking", True, False
 
     if draft["step"] == "reason":
         reason = "Routine check-up" if lowered in NONE_EQUIVALENTS else text.strip()
         if _looks_like_gibberish(reason):
-            return "Please provide a brief visit reason (or say 'none').", False, "Validation Prompt", True
+            return "Please provide a brief visit reason (or say 'none').", False, "Validation Prompt", True, False
         draft["reason"] = reason
-        receipt, err, _status = _create_appointment_record(
+        receipt, err, status_code = _create_appointment_record(
             draft["patient_name"], draft["clinician"], draft["datetime"], draft["reason"]
         )
         draft.update({
@@ -1231,22 +1332,28 @@ def _handle_receptionist_booking_flow(state, text):
             "reason": "",
         })
         if err:
-            return f"Unable to finalize booking: {err}", False, "Scheduling Conflict", True
+            tag = "Database Unavailable" if status_code == 503 else "Scheduling Conflict"
+            return f"Unable to finalize booking: {err}", False, tag, True, False
+        if receipt["appointment_id"] not in state["owned_appointment_ids"]:
+            state["owned_appointment_ids"].append(receipt["appointment_id"])
+        if not auth["is_staff"] and not state.get("bound_patient_name"):
+            state["bound_patient_name"] = receipt["patient_name"]
         state["last_receipt"] = receipt
         return (
             f"Booking confirmed! Confirmation #{receipt['confirmation_code']} for "
             f"{receipt['patient_name']} with {receipt['clinician']} on "
-            f"{receipt['formatted_datetime']}. It is now synced with the Front Desk queue.",
+            f"{receipt['formatted_datetime']}. It is saved in MySQL and synced with the Front Desk queue.",
             True,
             "Booking Confirmed",
             True,
+            False,
         )
 
-    return "Let's try that again. How can I assist you?", False, "Receptionist", True
+    return "Let's try that again. How can I assist you?", False, "Receptionist", True, False
 
 
-def _handle_receptionist_message(state, text):
-    """Process Receptionist Bot queries and return (reply, valid, tag, supported)."""
+def _handle_receptionist_message(state, text, auth):
+    """Process Receptionist Bot queries and return (reply, valid, tag, supported, access_denied)."""
     cleaned = (text or "").strip()
     lowered = cleaned.lower()
 
@@ -1257,63 +1364,89 @@ def _handle_receptionist_message(state, text):
             False,
             "Validation Prompt",
             True,
+            False,
         )
 
     # Continue active booking conversation if already started
     if state["booking_draft"]["active"]:
-        return _handle_receptionist_booking_flow(state, cleaned)
+        return _handle_receptionist_booking_flow(state, cleaned, auth)
 
     if _looks_like_gibberish(cleaned):
         return (
             "I didn't understand that message. You can ask about supported appointment "
-            "features, clinic hours, location, doctors, or book/reschedule/cancel an appointment.",
+            "features, clinic hours, location, doctors, or book/reschedule/cancel your appointment.",
             False,
             "Validation Prompt",
             True,
+            False,
         )
 
     # Explicit unsupported requests (services, unknown doctors/specialties, billing/records)
     unsupported_msg = _detect_unsupported_request(cleaned)
     if unsupported_msg:
-        return unsupported_msg, False, "Unsupported Request", False
+        return unsupported_msg, False, "Unsupported Request", False, False
 
     # Capabilities / supported appointment features overview
     if _is_capabilities_query(cleaned):
-        return SUPPORTED_FEATURES_SUMMARY, True, "Supported Features", True
+        return SUPPORTED_FEATURES_SUMMARY, True, "Supported Features", True, False
 
     # Informational how-to questions about booking/rescheduling/cancelling (do NOT mutate DB)
     howto_answer = _detect_appointment_howto(cleaned)
     if howto_answer:
-        return howto_answer, True, "Appointment Guide", True
+        return howto_answer, True, "Appointment Guide", True, False
 
     # Routine clinic FAQs
     faq_answer = _detect_faq(cleaned)
     if faq_answer:
-        return faq_answer, True, "Clinic FAQ", True
+        return faq_answer, True, "Clinic FAQ", True, False
 
-    # Appointment lookup & today's queue query (live from Nick's appointments store)
-    if _is_appointment_lookup(cleaned):
-        all_appts, _backend = _fetch_appointments()
-        if "queue" in lowered or "today" in lowered:
-            today_str = datetime.now().date().isoformat()
-            todays = [
-                a for a in all_appts
-                if a["status"] == "scheduled" and str(a["datetime"]).startswith(today_str)
-            ]
-            if not todays:
-                return "There are currently no appointments scheduled in today's Front Desk queue.", True, "Appointment Lookup", True
-            lines = ", ".join(
-                f"#{a['id']} {a['patient_name']} with {a['clinician']} ({_format_display_datetime(a['datetime'])})"
-                for a in todays
+    # Staff-only Front Desk queue restriction (check BEFORE general lookup/DB error)
+    if _is_front_desk_queue_query(cleaned):
+        if not auth["is_staff"]:
+            return (
+                "Access Restricted: Viewing the clinic-wide Front Desk queue is "
+                "restricted to authorized clinic staff.",
+                False,
+                "Access Restricted",
+                False,
+                True,
             )
-            return f"Today's scheduled Front Desk queue ({len(todays)}): {lines}.", True, "Appointment Lookup", True
+        all_appts, backend = _fetch_appointments()
+        if all_appts is None or backend == "mysql_unavailable":
+            return _db_unavailable_msg(), False, "Database Unavailable", True, False
+        today_str = datetime.now().date().isoformat()
+        todays = [
+            a for a in all_appts
+            if a["status"] == "scheduled" and str(a["datetime"]).startswith(today_str)
+        ]
+        if not todays:
+            return "There are currently no appointments scheduled in today's Front Desk queue.", True, "Front Desk Queue", True, False
+        lines = ", ".join(
+            f"#{a['id']} {a['patient_name']} with {a['clinician']} ({_format_display_datetime(a['datetime'])})"
+            for a in todays
+        )
+        return f"Today's scheduled Front Desk queue ({len(todays)}): {lines}.", True, "Front Desk Queue", True, False
+
+    # Appointment lookup (strictly scoped to caller's authorized appointments)
+    if _is_appointment_lookup(cleaned):
+        all_appts, backend = _fetch_appointments()
+        if all_appts is None or backend == "mysql_unavailable":
+            return _db_unavailable_msg(), False, "Database Unavailable", True, False
 
         id_match = re.search(r"#(\d+)\b", cleaned)
         if id_match:
             appt_id = int(id_match.group(1))
             match = next((a for a in all_appts if a["id"] == appt_id), None)
             if not match:
-                return f"I couldn't find appointment #{appt_id}.", False, "Appointment Lookup", True
+                return f"I couldn't find appointment #{appt_id}.", False, "Appointment Lookup", True, False
+            if not _can_access_appointment(match, state, auth):
+                return (
+                    "Access Denied: You do not have permission to view another patient's appointment.",
+                    False,
+                    "Access Denied",
+                    False,
+                    True,
+                )
             return (
                 f"Appointment #{match['id']} (CAI-{8800 + match['id']}): "
                 f"{match['patient_name']} with {match['clinician']} on "
@@ -1321,29 +1454,58 @@ def _handle_receptionist_message(state, text):
                 True,
                 "Appointment Lookup",
                 True,
+                False,
             )
 
-        if not all_appts:
-            return "There are currently no appointments in the system. Say 'Book an appointment' to create one.", True, "Appointment Lookup", True
+        if _mentions_other_patient(cleaned, all_appts, state, auth):
+            return (
+                "Access Denied: You can only view your own appointments.",
+                False,
+                "Access Denied",
+                False,
+                True,
+            )
 
-        known_name = state["intake_data"].get("patient_name", "")
-        filtered = [a for a in all_appts if a["patient_name"].lower() in lowered]
-        if not filtered and known_name:
-            filtered = [a for a in all_appts if a["patient_name"].lower() == known_name.lower()]
-        display = filtered if filtered else all_appts
+        # If authenticated patient asks for a different name via "appointments for <X>"
+        for_name = re.search(r"\bappointments?\s+for\s+([a-z]+(?:\s+[a-z]+)?)\b", lowered)
+        if for_name and not auth["is_staff"]:
+            asked_name = for_name.group(1).strip()
+            allowed_name = auth["patient_name"] if auth["is_authenticated_patient"] else state.get("bound_patient_name", "")
+            if not allowed_name or asked_name.lower() != allowed_name.lower():
+                return (
+                    "Access Denied: You can only view your own appointments.",
+                    False,
+                    "Access Denied",
+                    False,
+                    True,
+                )
+
+        visible = _visible_appointments_for_caller(all_appts, state, auth)
+        if not visible:
+            return (
+                "You currently have no scheduled appointments on your account. "
+                "Say 'Book an appointment' to schedule one.",
+                True,
+                "Appointment Lookup",
+                True,
+                False,
+            )
 
         summary = "; ".join(
             f"#{a['id']} {a['patient_name']} with {a['clinician']} on {_format_display_datetime(a['datetime'])} [{a['status']}]"
-            for a in display[:5]
+            for a in visible[:5]
         )
-        return f"Current appointments ({len(display)}): {summary}.", True, "Appointment Lookup", True
+        return f"Your appointments ({len(visible)}): {summary}.", True, "Appointment Lookup", True, False
 
     # Available slots query
     if any(k in lowered for k in ("slot", "opening", "openings", "available", "availability")):
         clinician = _match_clinician(cleaned)
-        slots = _available_slots(clinician or None)
+        all_appts, backend = _fetch_appointments()
+        if all_appts is None or backend == "mysql_unavailable":
+            return _db_unavailable_msg(), False, "Database Unavailable", True, False
+        slots = _available_slots(clinician or None, preloaded_appts=all_appts, backend_hint=backend)
         if not slots:
-            return "There are currently no open slots available.", True, "Scheduling", True
+            return "There are currently no open slots available.", True, "Scheduling", True, False
         summary_lines = ", ".join(s["label"] for s in slots[:4])
         return (
             f"Here are the next available openings: {summary_lines}. "
@@ -1351,92 +1513,150 @@ def _handle_receptionist_message(state, text):
             True,
             "Available Slots",
             True,
+            False,
         )
 
-    # Cancel appointment action
+    # Cancel appointment action (enforces ownership)
     if "cancel" in lowered:
-        all_appts, _backend = _fetch_appointments()
-        scheduled = [a for a in all_appts if a["status"] == "scheduled"]
+        all_appts, backend = _fetch_appointments()
+        if all_appts is None or backend == "mysql_unavailable":
+            return _db_unavailable_msg(), False, "Database Unavailable", True, False
+
         id_match = re.search(r"#?(\d+)", cleaned)
         if id_match:
             appt_id = int(id_match.group(1))
-            updated, err, _code, _b = _cancel_appointment_record(appt_id)
+            target = next((a for a in all_appts if a["id"] == appt_id), None)
+            if not target:
+                return f"Appointment #{appt_id} was not found.", False, "Validation Prompt", True, False
+            if not _can_access_appointment(target, state, auth):
+                return (
+                    "Access Denied: You can only cancel your own appointments.",
+                    False,
+                    "Access Denied",
+                    False,
+                    True,
+                )
+            updated, err, status_code, _b = _cancel_appointment_record(appt_id)
             if err:
-                return err, False, "Validation Prompt", True
+                tag = "Database Unavailable" if status_code == 503 else "Validation Prompt"
+                return err, False, tag, True, False
             if state.get("last_receipt") and state["last_receipt"]["appointment_id"] == updated["id"]:
                 state["last_receipt"]["status"] = "cancelled"
             return (
                 f"Appointment #{updated['id']} for {updated['patient_name']} with "
-                f"{updated['clinician']} has been cancelled and updated in the Front Desk queue.",
+                f"{updated['clinician']} has been cancelled and updated in MySQL / the Front Desk queue.",
                 True,
                 "Cancelled",
                 True,
+                False,
             )
 
-        if not scheduled:
-            return "There are currently no active scheduled appointments to cancel.", True, "Receptionist", True
+        if _mentions_other_patient(cleaned, all_appts, state, auth):
+            return (
+                "Access Denied: You can only cancel your own appointments.",
+                False,
+                "Access Denied",
+                False,
+                True,
+            )
 
-        target = next((a for a in scheduled if a["patient_name"].lower() in lowered), None)
-        if not target and len(scheduled) == 1:
-            target = scheduled[0]
+        visible_scheduled = [
+            a for a in _visible_appointments_for_caller(all_appts, state, auth)
+            if a["status"] == "scheduled"
+        ]
+        if not visible_scheduled:
+            return "You have no active scheduled appointments to cancel.", True, "Receptionist", True, False
+
+        target = next((a for a in visible_scheduled if a["patient_name"].lower() in lowered), None)
+        if not target and len(visible_scheduled) == 1:
+            target = visible_scheduled[0]
 
         if not target:
             appt_list = "; ".join(
                 f"#{a['id']} {a['patient_name']} ({a['clinician']} at {_format_display_datetime(a['datetime'])})"
-                for a in scheduled
+                for a in visible_scheduled
             )
             return (
-                f"Which appointment would you like to cancel? Active bookings: {appt_list}. "
-                f"Reply with 'cancel #<id>' (for example, 'cancel #{scheduled[0]['id']}').",
+                f"Which of your appointments would you like to cancel? Active bookings: {appt_list}. "
+                f"Reply with 'cancel #<id>' (for example, 'cancel #{visible_scheduled[0]['id']}').",
                 True,
                 "Cancel Appointment",
                 True,
+                False,
             )
 
-        updated, err, _code, _b = _cancel_appointment_record(target["id"])
+        updated, err, status_code, _b = _cancel_appointment_record(target["id"])
         if err:
-            return err, False, "Validation Prompt", True
+            tag = "Database Unavailable" if status_code == 503 else "Validation Prompt"
+            return err, False, tag, True, False
         if state.get("last_receipt") and state["last_receipt"]["appointment_id"] == updated["id"]:
             state["last_receipt"]["status"] = "cancelled"
         return (
             f"Appointment #{updated['id']} for {updated['patient_name']} with "
-            f"{updated['clinician']} has been cancelled and updated in the Front Desk queue.",
+            f"{updated['clinician']} has been cancelled and updated in MySQL / the Front Desk queue.",
             True,
             "Cancelled",
             True,
+            False,
         )
 
-    # Reschedule appointment action
+    # Reschedule appointment action (enforces ownership)
     if "reschedule" in lowered:
-        all_appts, _backend = _fetch_appointments()
-        scheduled = [a for a in all_appts if a["status"] == "scheduled"]
-        if not scheduled:
-            return "There are currently no active scheduled appointments to reschedule.", True, "Receptionist", True
+        all_appts, backend = _fetch_appointments()
+        if all_appts is None or backend == "mysql_unavailable":
+            return _db_unavailable_msg(), False, "Database Unavailable", True, False
 
         target = None
         id_match = re.search(r"#?(\d+)", cleaned)
         if id_match:
             appt_id = int(id_match.group(1))
             target = next((a for a in all_appts if a["id"] == appt_id), None)
-            if target and target["status"] == "cancelled":
-                return "Cannot reschedule a cancelled appointment.", False, "Validation Prompt", True
+            if not target:
+                return f"Appointment #{appt_id} was not found.", False, "Validation Prompt", True, False
+            if not _can_access_appointment(target, state, auth):
+                return (
+                    "Access Denied: You can only reschedule your own appointments.",
+                    False,
+                    "Access Denied",
+                    False,
+                    True,
+                )
+            if target["status"] == "cancelled":
+                return "Cannot reschedule a cancelled appointment.", False, "Validation Prompt", True, False
+
+        if _mentions_other_patient(cleaned, all_appts, state, auth):
+            return (
+                "Access Denied: You can only reschedule your own appointments.",
+                False,
+                "Access Denied",
+                False,
+                True,
+            )
+
+        visible_scheduled = [
+            a for a in _visible_appointments_for_caller(all_appts, state, auth)
+            if a["status"] == "scheduled"
+        ]
         if not target:
-            target = next((a for a in scheduled if a["patient_name"].lower() in lowered), None)
-        if not target and len(scheduled) == 1:
-            target = scheduled[0]
+            if not visible_scheduled:
+                return "You have no active scheduled appointments to reschedule.", True, "Receptionist", True, False
+            target = next((a for a in visible_scheduled if a["patient_name"].lower() in lowered), None)
+            if not target and len(visible_scheduled) == 1:
+                target = visible_scheduled[0]
 
         new_dt_str = _parse_natural_datetime(cleaned)
         if not target:
             appt_list = "; ".join(
                 f"#{a['id']} {a['patient_name']} ({a['clinician']})"
-                for a in scheduled
+                for a in visible_scheduled
             )
             return (
                 f"Please specify which appointment ID to reschedule and the new date/time. "
-                f"Active bookings: {appt_list}.",
+                f"Your active bookings: {appt_list}.",
                 True,
                 "Reschedule",
                 True,
+                False,
             )
         if not new_dt_str:
             return (
@@ -1446,16 +1666,18 @@ def _handle_receptionist_message(state, text):
                 False,
                 "Reschedule",
                 True,
+                False,
             )
 
         new_dt = _parse_any_datetime(new_dt_str)
         hours_err = _validate_appointment_datetime(new_dt)
         if hours_err:
-            return hours_err, False, "Unsupported Request", False
+            return hours_err, False, "Unsupported Request", False, False
 
-        updated, err, _code, _b = _update_appointment_datetime(target["id"], new_dt)
+        updated, err, status_code, _b = _update_appointment_datetime(target["id"], new_dt)
         if err:
-            return err, False, "Scheduling Conflict", True
+            tag = "Database Unavailable" if status_code == 503 else "Scheduling Conflict"
+            return err, False, tag, True, False
 
         formatted = _format_display_datetime(updated["datetime"])
         if state.get("last_receipt") and state["last_receipt"]["appointment_id"] == updated["id"]:
@@ -1466,11 +1688,37 @@ def _handle_receptionist_message(state, text):
             True,
             "Rescheduled",
             True,
+            False,
         )
 
-    # Book appointment action (either full one-liner or start guided booking)
+    # Book appointment action (enforces patient identity isolation & MySQL availability)
     if any(k in lowered for k in ("book", "schedule", "appointment", "visit", "see dr")):
-        known_name = state["intake_data"].get("patient_name", "")
+        all_appts, backend = _fetch_appointments()
+        if all_appts is None or backend == "mysql_unavailable":
+            return _db_unavailable_msg(), False, "Database Unavailable", True, False
+
+        if auth["is_authenticated_patient"]:
+            known_name = auth["patient_name"]
+            for_match = re.search(r"\bfor\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b", cleaned)
+            if for_match and for_match.group(1).strip().lower() != known_name.lower():
+                return (
+                    f"Access Denied: You can only book appointments for your own account ({known_name}).",
+                    False,
+                    "Access Denied",
+                    False,
+                    True,
+                )
+            if _mentions_other_patient(cleaned, all_appts, state, auth):
+                return (
+                    f"Access Denied: You can only book appointments for your own account ({known_name}).",
+                    False,
+                    "Access Denied",
+                    False,
+                    True,
+                )
+        else:
+            known_name = state["intake_data"].get("patient_name") or state.get("bound_patient_name", "")
+
         clinician = _match_clinician(cleaned)
         dt_iso = _parse_natural_datetime(cleaned)
 
@@ -1478,15 +1726,20 @@ def _handle_receptionist_message(state, text):
             parsed_dt = _parse_any_datetime(dt_iso)
             hours_err = _validate_appointment_datetime(parsed_dt)
             if hours_err:
-                return hours_err, False, "Unsupported Request", False
+                return hours_err, False, "Unsupported Request", False, False
 
         if known_name and clinician and dt_iso:
-            receipt, err, _status = _create_appointment_record(
+            receipt, err, status_code = _create_appointment_record(
                 known_name, clinician, dt_iso,
                 state["intake_data"].get("chief_complaint") or "Consultation",
             )
             if err:
-                return err, False, "Scheduling Conflict", True
+                tag = "Database Unavailable" if status_code == 503 else "Scheduling Conflict"
+                return err, False, tag, True, False
+            if receipt["appointment_id"] not in state["owned_appointment_ids"]:
+                state["owned_appointment_ids"].append(receipt["appointment_id"])
+            if not auth["is_staff"] and not state.get("bound_patient_name"):
+                state["bound_patient_name"] = receipt["patient_name"]
             state["last_receipt"] = receipt
             return (
                 f"Booking confirmed! Confirmation #{receipt['confirmation_code']} for "
@@ -1495,6 +1748,7 @@ def _handle_receptionist_message(state, text):
                 True,
                 "Booking Confirmed",
                 True,
+                False,
             )
 
         draft = state["booking_draft"]
@@ -1506,7 +1760,7 @@ def _handle_receptionist_message(state, text):
 
         if not draft["patient_name"]:
             draft["step"] = "patient_name"
-            return "I'd be happy to book an appointment! What is the patient's full name?", True, "Booking", True
+            return "I'd be happy to book an appointment! What is the patient's full name?", True, "Booking", True, False
         if not draft["clinician"]:
             draft["step"] = "clinician"
             return (
@@ -1515,10 +1769,11 @@ def _handle_receptionist_message(state, text):
                 True,
                 "Booking",
                 True,
+                False,
             )
         if not draft["datetime"]:
             draft["step"] = "datetime"
-            slots = _available_slots(draft["clinician"])
+            slots = _available_slots(draft["clinician"], preloaded_appts=all_appts, backend_hint=backend)
             slot_preview = ", ".join(s["label"].split(" — ")[1] for s in slots[:3])
             return (
                 f"Which date and time works best with {draft['clinician']}? "
@@ -1526,34 +1781,43 @@ def _handle_receptionist_message(state, text):
                 True,
                 "Booking",
                 True,
+                False,
             )
         draft["step"] = "reason"
-        return "What is the brief reason for the visit?", True, "Booking", True
+        return "What is the brief reason for the visit?", True, "Booking", True, False
 
     # Any other unrecognized / off-topic query in receptionist mode
     return (
         "Sorry, I can't help with that request. I am limited to clinic FAQs "
-        "(hours, location, doctors, policies) and managing standard in-clinic "
-        "appointments (checking slots, viewing bookings, booking, rescheduling, and "
+        "(hours, location, doctors, policies) and managing your own in-clinic "
+        "appointments (checking slots, viewing your bookings, booking, rescheduling, and "
         "cancelling). Ask 'What appointment features do you support?' for details.",
         False,
         "Unsupported Request",
         False,
+        False,
     )
 
 
-def _state_payload(sid, state, extra=None):
+def _state_payload(sid, state, auth=None, extra=None):
+    auth = auth or _get_auth_context()
     all_appts, backend = _fetch_appointments()
+    visible_appts = _visible_appointments_for_caller(all_appts, state, auth)
     payload = {
         "session_id": sid,
         "mode": state["mode"],
         "intake_summary": _build_intake_summary(state),
         "messages": state["messages"],
         "quick_replies": _quick_replies_for_state(state),
-        "available_slots": _available_slots(preloaded_appts=all_appts),
+        "available_slots": _available_slots(preloaded_appts=all_appts, backend_hint=backend),
         "clinicians": CLINIC_CLINICIANS,
-        "appointments": all_appts,
+        "appointments": visible_appts,
         "appointment_backend": backend,
+        "auth": {
+            "role": auth["role"],
+            "is_staff": auth["is_staff"],
+            "patient_name": auth["patient_name"],
+        },
         "last_receipt": state["last_receipt"],
     }
     if extra:
@@ -1609,6 +1873,7 @@ def post_bot_message():
     data = request.get_json(silent=True) or {}
     sid = _get_session_id(data)
     state = _get_state(sid)
+    auth = _get_auth_context()
 
     requested_mode = data.get("mode")
     if requested_mode in ("intake", "receptionist") and requested_mode != state["mode"]:
@@ -1639,10 +1904,11 @@ def post_bot_message():
             "to the nearest emergency room immediately."
         )
         _append_message(state, "bot", emergency_msg, mode, tag="Emergency Notice")
-        return jsonify(_state_payload(sid, state, {
+        return jsonify(_state_payload(sid, state, auth=auth, extra={
             "reply": emergency_msg,
             "valid": False,
             "supported": False,
+            "access_denied": False,
             "guardrail_triggered": True,
         }))
 
@@ -1657,24 +1923,26 @@ def post_bot_message():
             current_prompt = INTAKE_PROMPTS[state["intake_step"]].format(**state["intake_data"])
             guardrail_msg = f"{guardrail_msg}\n\nTo continue your intake: {current_prompt}"
         _append_message(state, "bot", guardrail_msg, mode, tag="Safety Guardrail")
-        return jsonify(_state_payload(sid, state, {
+        return jsonify(_state_payload(sid, state, auth=auth, extra={
             "reply": guardrail_msg,
             "valid": False,
             "supported": False,
+            "access_denied": False,
             "guardrail_triggered": True,
         }))
 
     if mode == "intake":
-        reply, is_valid, tag, is_supported = _handle_intake_message(state, trimmed)
+        reply, is_valid, tag, is_supported, access_denied = _handle_intake_message(state, trimmed)
     else:
-        reply, is_valid, tag, is_supported = _handle_receptionist_message(state, trimmed)
+        reply, is_valid, tag, is_supported, access_denied = _handle_receptionist_message(state, trimmed, auth)
 
     _append_message(state, "bot", reply, state["mode"], tag=tag)
 
-    return jsonify(_state_payload(sid, state, {
+    return jsonify(_state_payload(sid, state, auth=auth, extra={
         "reply": reply,
         "valid": is_valid,
         "supported": is_supported,
+        "access_denied": access_denied,
         "guardrail_triggered": False,
     }))
 
@@ -1709,19 +1977,32 @@ def quick_book_appointment():
     data = request.get_json(silent=True) or {}
     sid = _get_session_id(data)
     state = _get_state(sid)
+    auth = _get_auth_context()
 
-    patient_name = data.get("patient_name") or state["intake_data"].get("patient_name", "")
+    requested_name = data.get("patient_name") or state["intake_data"].get("patient_name", "")
+    allowed, resolved_name, auth_err = _check_booking_identity(requested_name, state, auth)
+    if not allowed:
+        return jsonify({"error": auth_err, "access_denied": True}), 403
+
     clinician = data.get("clinician", "")
     dt_str = data.get("datetime", "")
     reason = data.get("reason") or state["intake_data"].get("chief_complaint", "")
 
     receipt, err, status_code = _create_appointment_record(
-        patient_name, clinician, dt_str, reason
+        resolved_name, clinician, dt_str, reason
     )
     if err:
-        return jsonify({"error": err}), status_code
+        return jsonify({
+            "error": err,
+            "appointment_backend": "mysql_unavailable" if status_code == 503 else "mysql",
+        }), status_code
 
+    if receipt["appointment_id"] not in state["owned_appointment_ids"]:
+        state["owned_appointment_ids"].append(receipt["appointment_id"])
+    if not auth["is_staff"] and not state.get("bound_patient_name"):
+        state["bound_patient_name"] = receipt["patient_name"]
     state["last_receipt"] = receipt
+
     confirm_msg = (
         f"Appointment confirmed via Receptionist Bot! Confirmation #{receipt['confirmation_code']} "
         f"for {receipt['patient_name']} with {receipt['clinician']} on "
@@ -1730,11 +2011,12 @@ def quick_book_appointment():
     _append_message(state, "bot", confirm_msg, state["mode"], tag="Booking Confirmed")
 
     all_appts, backend = _fetch_appointments()
+    visible_appts = _visible_appointments_for_caller(all_appts, state, auth)
     return jsonify({
         "receipt": receipt,
         "messages": state["messages"],
-        "available_slots": _available_slots(preloaded_appts=all_appts),
-        "appointments": all_appts,
+        "available_slots": _available_slots(preloaded_appts=all_appts, backend_hint=backend),
+        "appointments": visible_appts,
         "appointment_backend": backend,
     }), 201
 
