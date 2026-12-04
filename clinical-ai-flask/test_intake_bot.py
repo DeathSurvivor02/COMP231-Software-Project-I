@@ -47,8 +47,15 @@ def _next_sunday(hour=11, minute=0):
     return candidate
 
 
+class FakeMySQLTableMissingError(Exception):
+    def __init__(self):
+        super().__init__("Table 'scribeflow_db.appointment_owners' doesn't exist")
+        self.errno = 1146
+
+
 class FakeCursor:
-    """In-memory cursor mimicking Nick's MySQL scribeflow_db.appointments queries."""
+    """In-memory cursor mimicking Nick's MySQL scribeflow_db.appointments queries
+    under least-privilege permissions (SELECT, INSERT, UPDATE, DELETE only)."""
 
     def __init__(self, store):
         self.store = store
@@ -61,6 +68,7 @@ class FakeCursor:
 
         if (
             low.startswith("select * from appointments where id = %s")
+            or low.startswith("select id from appointments where id = %s")
             or low.startswith(
                 "select id, patient_name, clinician, datetime, reason, status from appointments where id = %s"
             )
@@ -132,6 +140,22 @@ class FakeCursor:
                 if r["id"] == appt_id:
                     r["status"] = "cancelled"
             self._results = []
+        elif low.startswith("create "):
+            raise PermissionError("1142 (42000): CREATE command denied to user")
+        elif low.startswith("insert into appointment_owners"):
+            if not self.store.get("owners_table_exists", True):
+                raise FakeMySQLTableMissingError()
+            appt_id, patient_id = params
+            self.store.setdefault("owners", {})[appt_id] = patient_id
+            self._results = []
+        elif low.startswith("select appointment_id, patient_id from appointment_owners"):
+            if not self.store.get("owners_table_exists", True):
+                raise FakeMySQLTableMissingError()
+            owners = self.store.get("owners", {})
+            self._results = [
+                {"appointment_id": aid, "patient_id": pid}
+                for aid, pid in owners.items()
+            ]
         elif "date(datetime) = %s" in low:
             day_str = str(params[0])
             self._results = sorted(
@@ -158,12 +182,22 @@ class FakeCursor:
 class FakeMySQLConnection:
     def __init__(self, store):
         self.store = store
+        self._snapshot_rows = [dict(r) for r in store["rows"]]
+        self._snapshot_next_id = store["next_id"]
+        self._snapshot_owners = dict(store.get("owners", {}))
 
     def cursor(self, dictionary=False):
         return FakeCursor(self.store)
 
     def commit(self):
-        pass
+        self._snapshot_rows = [dict(r) for r in self.store["rows"]]
+        self._snapshot_next_id = self.store["next_id"]
+        self._snapshot_owners = dict(self.store.get("owners", {}))
+
+    def rollback(self):
+        self.store["rows"] = [dict(r) for r in self._snapshot_rows]
+        self.store["next_id"] = self._snapshot_next_id
+        self.store["owners"] = dict(self._snapshot_owners)
 
     def close(self):
         pass
@@ -177,7 +211,7 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
         intake_bot._sessions.clear()
         intake_bot._intake_records.clear()
         intake_bot._next_intake_id[0] = 1
-        self.fake_db = {"rows": [], "next_id": 1}
+        self.fake_db = {"rows": [], "next_id": 1, "owners": {}, "owners_table_exists": True}
         self._db_patcher = patch.object(
             appointments_store,
             "get_db_connection",
@@ -384,8 +418,8 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
         if target_dt.date() == (datetime.now() + timedelta(days=1)).date():
             target_dt = _next_weekday(hour=10, minute=0, days_ahead=4)
 
-        self.client.post("/api/appointments", json={
-            "patient_name": "Elena Rostova",
+        self.client.post("/api/bot/book", json={
+            "session_id": sid,
             "clinician": "Dr. Patel",
             "datetime": initial_dt.strftime("%Y-%m-%dT%H:%M"),
             "reason": "Follow-up",
@@ -521,18 +555,22 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
         slot2 = _next_weekday(hour=14, minute=0, days_ahead=2)
         slot3 = _next_weekday(hour=15, minute=30, days_ahead=3)
 
+        # Seed Marcus Vance (#1) externally and Elena Rostova (#2) owned by patient_id=3
         self.client.post("/api/appointments", json={
             "patient_name": "Marcus Vance",
             "clinician": "Dr. Chen",
             "datetime": slot1.strftime("%Y-%m-%dT%H:%M"),
             "reason": "Annual physical",
         })
-        self.client.post("/api/appointments", json={
-            "patient_name": "Elena Rostova",
+        self._login("patient_demo", "PatientDemo123!")
+        pat_sid = "test-patient-elena"
+        self.client.post("/api/bot/book", json={
+            "session_id": pat_sid,
             "clinician": "Dr. Patel",
             "datetime": slot2.strftime("%Y-%m-%dT%H:%M"),
             "reason": "Follow-up",
         })
+        self.client.post("/logout")
 
         # 1. Unauthenticated session cannot view or modify Marcus Vance's (#1) or Elena's (#2)
         anon_sid = "test-anon-privacy"
@@ -553,7 +591,6 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
 
         # 2. Log in as patient_demo (id=3 -> Elena Rostova)
         self._login("patient_demo", "PatientDemo123!")
-        pat_sid = "test-patient-elena"
 
         pat_state = self.client.get(f"/api/bot/state?session_id={pat_sid}").get_json()
         self.assertEqual(pat_state["auth"]["patient_name"], "Elena Rostova")
@@ -609,6 +646,132 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
         }).get_json()
         self.assertTrue(elena_cancel_own["valid"])
         self.assertIn("cancelled", elena_cancel_own["reply"].lower())
+
+    def test_same_name_patients_isolated_by_patient_id(self):
+        """Even if two patients share the same name, stable patient_id prevents cross-access."""
+        slot1 = _next_weekday(hour=10, minute=0, days_ahead=2)
+        slot2 = _next_weekday(hour=14, minute=0, days_ahead=2)
+        slot3 = _next_weekday(hour=15, minute=0, days_ahead=3)
+
+        # Appointment #1 belongs to another patient (patient_id=99) who happens to share the name 'Elena Rostova'
+        self.client.post("/api/appointments", json={
+            "patient_name": "Elena Rostova",
+            "clinician": "Dr. Chen",
+            "datetime": slot1.strftime("%Y-%m-%dT%H:%M"),
+            "reason": "Other Elena visit",
+        })
+        self.fake_db["owners"][1] = 99
+
+        # Log in as patient_demo (id=3 -> Elena Rostova) and book #2
+        self._login("patient_demo", "PatientDemo123!")
+        pat_sid = "test-same-name-id"
+        book_res = self.client.post("/api/bot/book", json={
+            "session_id": pat_sid,
+            "clinician": "Dr. Patel",
+            "datetime": slot2.strftime("%Y-%m-%dT%H:%M"),
+            "reason": "My own follow-up",
+        })
+        self.assertEqual(book_res.status_code, 201)
+        self.assertEqual(self.fake_db["owners"][2], 3)
+
+        # State should ONLY expose #2 (patient_id=3), NOT #1 (patient_id=99)
+        state = self.client.get(f"/api/bot/state?session_id={pat_sid}").get_json()
+        self.assertEqual(len(state["appointments"]), 1)
+        self.assertEqual(state["appointments"][0]["id"], 2)
+
+        # Trying to view, reschedule, or cancel #1 (patient_id=99) must be denied
+        self.client.post("/api/bot/mode", json={"session_id": pat_sid, "mode": "receptionist"})
+
+        chk = self.client.post("/api/bot/message", json={
+            "session_id": pat_sid, "message": "Check #1"
+        }).get_json()
+        self.assertTrue(chk["access_denied"])
+
+        resched = self.client.post("/api/bot/message", json={
+            "session_id": pat_sid,
+            "message": f"Reschedule #1 to {slot3.strftime('%Y-%m-%dT%H:%M')}",
+        }).get_json()
+        self.assertTrue(resched["access_denied"])
+
+        cancel = self.client.post("/api/bot/message", json={
+            "session_id": pat_sid, "message": "Cancel #1"
+        }).get_json()
+        self.assertTrue(cancel["access_denied"])
+
+        # Confirm #1 in MySQL was untouched
+        appts = self.client.get("/api/appointments").get_json()
+        self.assertEqual(appts[0]["status"], "scheduled")
+        self.assertEqual(appts[0]["datetime"], slot1.strftime("%Y-%m-%d %H:%M:%S"))
+
+    def test_unowned_frontdesk_appointment_denied_until_staff_assigns_owner(self):
+        """Appointments without an appointment_owners row are denied to patients (no name fallback)."""
+        slot1 = _next_weekday(hour=10, minute=0, days_ahead=2)
+        slot2 = _next_weekday(hour=11, minute=15, days_ahead=3)
+
+        # Created externally via Nick's Front Desk API (no appointment_owners entry)
+        self.client.post("/api/appointments", json={
+            "patient_name": "Elena Rostova",
+            "clinician": "Dr. Chen",
+            "datetime": slot1.strftime("%Y-%m-%dT%H:%M"),
+            "reason": "Front desk booking",
+        })
+
+        # Logged in as patient_demo (id=3 -> Elena Rostova): must NOT match by name alone
+        self._login("patient_demo", "PatientDemo123!")
+        pat_sid = "test-unowned-strict"
+        state = self.client.get(f"/api/bot/state?session_id={pat_sid}").get_json()
+        self.assertEqual(state["appointments"], [])
+
+        self.client.post("/api/bot/mode", json={"session_id": pat_sid, "mode": "receptionist"})
+        self.assertTrue(self.client.post("/api/bot/message", json={
+            "session_id": pat_sid, "message": "Check #1"
+        }).get_json()["access_denied"])
+        self.assertTrue(self.client.post("/api/bot/message", json={
+            "session_id": pat_sid, "message": f"Reschedule #1 to {slot2.strftime('%Y-%m-%dT%H:%M')}"
+        }).get_json()["access_denied"])
+        self.assertTrue(self.client.post("/api/bot/message", json={
+            "session_id": pat_sid, "message": "Cancel #1"
+        }).get_json()["access_denied"])
+
+        # Patient cannot self-assign ownership
+        pat_assign = self.client.post("/api/bot/appointments/1/assign-owner", json={"patient_id": 3})
+        self.assertEqual(pat_assign.status_code, 403)
+
+        # Front Desk / Staff associates appointment #1 with patient_id=3
+        self._login("clinician_demo", "ClinicianDemo123!")
+        staff_assign = self.client.post("/api/bot/appointments/1/assign-owner", json={"patient_id": 3})
+        self.assertEqual(staff_assign.status_code, 200)
+        self.assertEqual(self.fake_db["owners"][1], 3)
+
+        # Now patient_demo (id=3) can view and reschedule #1
+        self._login("patient_demo", "PatientDemo123!")
+        state_after = self.client.get(f"/api/bot/state?session_id={pat_sid}").get_json()
+        self.assertEqual(len(state_after["appointments"]), 1)
+        resched = self.client.post("/api/bot/message", json={
+            "session_id": pat_sid,
+            "message": f"Reschedule #1 to {slot2.strftime('%Y-%m-%dT%H:%M')}",
+        }).get_json()
+        self.assertTrue(resched["valid"])
+        self.assertIn("rescheduled", resched["reply"].lower())
+
+    def test_missing_appointment_owners_schema_returns_503_and_rolls_back(self):
+        """If sql/schema.sql hasn't created appointment_owners, booking fails cleanly with 503 and rolls back."""
+        self.fake_db["owners_table_exists"] = False
+        self._login("patient_demo", "PatientDemo123!")
+        slot1 = _next_weekday(hour=10, minute=0, days_ahead=2)
+
+        res = self.client.post("/api/bot/book", json={
+            "session_id": "test-missing-schema",
+            "clinician": "Dr. Chen",
+            "datetime": slot1.strftime("%Y-%m-%dT%H:%M"),
+            "reason": "Checkup",
+        })
+        self.assertEqual(res.status_code, 503)
+        data = res.get_json()
+        self.assertIn("schema", data["error"].lower())
+        self.assertIn("appointment_owners", data["error"].lower())
+        # Verify transaction rolled back (no orphaned appointment in appointments table)
+        self.assertEqual(self.fake_db["rows"], [])
 
     def test_front_desk_queue_restricted_to_staff_roles(self):
         # Seed a scheduled appointment for today in MySQL

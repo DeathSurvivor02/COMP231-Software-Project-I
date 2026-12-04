@@ -286,11 +286,24 @@ def _db_unavailable_msg():
     )
 
 
-def _normalize_appt_row(row):
+def _schema_or_db_error_msg(exc):
+    errno = getattr(exc, "errno", None)
+    text = str(exc).lower()
+    if errno == 1146 or "doesn't exist" in text or "no such table" in text:
+        return (
+            "Appointment ownership schema is not initialized (missing 'appointment_owners' table). "
+            "Please run clinical-ai-flask/sql/schema.sql to set up the database."
+        )
+    return _db_unavailable_msg()
+
+
+def _normalize_appt_row(row, owner_patient_id=None):
     dt = _parse_any_datetime(row.get("datetime"))
+    resolved_pid = owner_patient_id if owner_patient_id is not None else row.get("patient_id")
     return {
         "id": row["id"],
         "patient_name": row["patient_name"],
+        "patient_id": resolved_pid,
         "clinician": row["clinician"],
         "datetime": _normalize_storage_datetime(dt) if dt else str(row.get("datetime", "")),
         "reason": row.get("reason") or "",
@@ -299,7 +312,7 @@ def _normalize_appt_row(row):
 
 
 def _fetch_appointments():
-    """Read appointments strictly from Nick's MySQL database."""
+    """Read appointments strictly from Nick's MySQL database (+ ownership mapping)."""
     if not hasattr(appointments_store, "get_db_connection"):
         return None, "mysql_unavailable"
 
@@ -312,7 +325,17 @@ def _fetch_appointments():
             "SELECT id, patient_name, clinician, datetime, reason, status "
             "FROM appointments ORDER BY id"
         )
-        rows = [_normalize_appt_row(r) for r in cursor.fetchall()]
+        raw_rows = cursor.fetchall()
+
+        owners_map = {}
+        try:
+            cursor.execute("SELECT appointment_id, patient_id FROM appointment_owners")
+            for owner_row in cursor.fetchall():
+                owners_map[owner_row["appointment_id"]] = owner_row["patient_id"]
+        except Exception:
+            pass
+
+        rows = [_normalize_appt_row(r, owners_map.get(r["id"])) for r in raw_rows]
         return rows, "mysql"
     except Exception:
         return None, "mysql_unavailable"
@@ -329,7 +352,7 @@ def _fetch_appointments():
                 pass
 
 
-def _insert_appointment(patient_name, clinician, dt, reason):
+def _insert_appointment(patient_name, clinician, dt, reason, patient_id=None):
     """Insert a scheduled appointment strictly into Nick's MySQL database."""
     if not hasattr(appointments_store, "get_db_connection"):
         return None, _db_unavailable_msg(), 503, "mysql_unavailable"
@@ -358,17 +381,71 @@ def _insert_appointment(patient_name, clinician, dt, reason):
             "VALUES (%s, %s, %s, %s, %s)",
             (patient_name, clinician, db_dt_str, reason, "scheduled"),
         )
-        conn.commit()
         new_id = cursor.lastrowid
+
+        if patient_id is not None:
+            cursor.execute(
+                "INSERT INTO appointment_owners (appointment_id, patient_id) "
+                "VALUES (%s, %s) ON DUPLICATE KEY UPDATE patient_id = VALUES(patient_id)",
+                (new_id, int(patient_id)),
+            )
+
+        conn.commit()
         cursor.execute(
             "SELECT id, patient_name, clinician, datetime, reason, status "
             "FROM appointments WHERE id = %s",
             (new_id,),
         )
         row = cursor.fetchone()
-        return _normalize_appt_row(row), "", 201, "mysql"
-    except Exception:
-        return None, _db_unavailable_msg(), 503, "mysql_unavailable"
+        return _normalize_appt_row(row, int(patient_id) if patient_id is not None else None), "", 201, "mysql"
+    except Exception as exc:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None, _schema_or_db_error_msg(exc), 503, "mysql_unavailable"
+    finally:
+        if cursor is not None:
+            try:
+                cursor.close()
+            except Exception:
+                pass
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _assign_appointment_owner(appt_id, patient_id):
+    """Associate an existing appointment with a verified patient_id in MySQL."""
+    if not hasattr(appointments_store, "get_db_connection"):
+        return False, _db_unavailable_msg(), 503
+
+    conn = None
+    cursor = None
+    try:
+        conn = appointments_store.get_db_connection()
+        cursor = conn.cursor(dictionary=True)
+        cursor.execute("SELECT id FROM appointments WHERE id = %s", (appt_id,))
+        if not cursor.fetchone():
+            return False, f"Appointment #{appt_id} not found.", 404
+
+        cursor.execute(
+            "INSERT INTO appointment_owners (appointment_id, patient_id) "
+            "VALUES (%s, %s) ON DUPLICATE KEY UPDATE patient_id = VALUES(patient_id)",
+            (appt_id, int(patient_id)),
+        )
+        conn.commit()
+        return True, "", 200
+    except Exception as exc:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return False, _schema_or_db_error_msg(exc), 503
     finally:
         if cursor is not None:
             try:
@@ -541,7 +618,8 @@ def _can_access_appointment(appt, state, auth):
     if auth["is_staff"]:
         return True
     if auth["is_authenticated_patient"]:
-        return appt["patient_name"].strip().lower() == auth["patient_name"].lower()
+        owner_id = appt.get("patient_id")
+        return owner_id is not None and str(owner_id) == str(auth["user_id"])
     return False
 
 
@@ -885,7 +963,7 @@ def _build_receipt(appt):
     }
 
 
-def _create_appointment_record(patient_name, clinician, dt_str, reason=""):
+def _create_appointment_record(patient_name, clinician, dt_str, reason="", patient_id=None):
     patient_name = (patient_name or "").strip()
     clinician = (clinician or "").strip()
     dt_str = (dt_str or "").strip()
@@ -911,7 +989,7 @@ def _create_appointment_record(patient_name, clinician, dt_str, reason=""):
         return None, hours_err, 400
 
     appt, err, status_code, _backend = _insert_appointment(
-        patient_name, matched_doc, dt, reason or "Booked via AI Receptionist"
+        patient_name, matched_doc, dt, reason or "Booked via AI Receptionist", patient_id=patient_id
     )
     if err:
         return None, err, status_code
@@ -1394,7 +1472,8 @@ def _handle_receptionist_booking_flow(state, text, auth):
             return "Please provide a brief visit reason (or say 'none').", False, "Validation Prompt", True, False
         draft["reason"] = reason
         receipt, err, status_code = _create_appointment_record(
-            draft["patient_name"], draft["clinician"], draft["datetime"], draft["reason"]
+            draft["patient_name"], draft["clinician"], draft["datetime"], draft["reason"],
+            patient_id=auth["user_id"] if auth["is_authenticated_patient"] else None,
         )
         draft.update({
             "active": False,
@@ -1829,6 +1908,7 @@ def _handle_receptionist_message(state, text, auth):
             receipt, err, status_code = _create_appointment_record(
                 known_name, clinician, dt_iso,
                 state["intake_data"].get("chief_complaint") or "Consultation",
+                patient_id=auth["user_id"] if auth["is_authenticated_patient"] else None,
             )
             if err:
                 tag = "Database Unavailable" if status_code == 503 else "Scheduling Conflict"
@@ -2086,7 +2166,8 @@ def quick_book_appointment():
     reason = data.get("reason") or state["intake_data"].get("chief_complaint", "")
 
     receipt, err, status_code = _create_appointment_record(
-        resolved_name, clinician, dt_str, reason
+        resolved_name, clinician, dt_str, reason,
+        patient_id=auth["user_id"] if auth["is_authenticated_patient"] else None,
     )
     if err:
         return jsonify({
@@ -2116,6 +2197,36 @@ def quick_book_appointment():
         "appointments": visible_appts,
         "appointment_backend": backend,
     }), 201
+
+
+@intake_bot_bp.route("/api/bot/appointments/<int:appt_id>/assign-owner", methods=["POST"])
+def assign_appointment_owner_route(appt_id):
+    """Allow authorized clinic staff to link an external appointment to a patient_id."""
+    auth = _get_auth_context()
+    if not auth["is_staff"]:
+        return jsonify({
+            "error": "Access denied: Only authorized clinic staff can assign appointment ownership.",
+            "access_denied": True,
+        }), 403
+
+    data = request.get_json(silent=True) or {}
+    raw_pid = data.get("patient_id")
+    try:
+        patient_id = int(raw_pid)
+        if patient_id <= 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        return jsonify({"error": "patient_id must be a positive integer."}), 400
+
+    ok, err, status_code = _assign_appointment_owner(appt_id, patient_id)
+    if not ok:
+        return jsonify({"error": err}), status_code
+
+    return jsonify({
+        "success": True,
+        "appointment_id": appt_id,
+        "patient_id": patient_id,
+    }), 200
 
 
 @intake_bot_bp.route("/api/bot/intakes", methods=["GET"])
