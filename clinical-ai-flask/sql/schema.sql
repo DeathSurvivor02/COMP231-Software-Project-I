@@ -54,6 +54,23 @@ CREATE TABLE IF NOT EXISTS appointments (
     status VARCHAR(20) DEFAULT 'scheduled'
 );
 
+-- Stable patient_id ownership mapping for appointments (Tanzeef - RBAC isolation)
+CREATE TABLE IF NOT EXISTS appointment_owners (
+    appointment_id INT PRIMARY KEY,
+    patient_id INT NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+    CONSTRAINT fk_owner_appointment
+        FOREIGN KEY (appointment_id)
+        REFERENCES appointments(id)
+        ON DELETE CASCADE,
+    CONSTRAINT chk_owner_patient_id
+        CHECK (patient_id > 0)
+);
+
+CREATE INDEX idx_owner_patient_id
+ON appointment_owners (patient_id);
+
 CREATE INDEX idx_patient_name
 ON patients (last_name, first_name);
 
