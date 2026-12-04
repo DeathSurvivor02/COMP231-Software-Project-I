@@ -47,8 +47,15 @@ def _next_sunday(hour=11, minute=0):
     return candidate
 
 
+class FakeMySQLTableMissingError(Exception):
+    def __init__(self):
+        super().__init__("Table 'scribeflow_db.appointment_owners' doesn't exist")
+        self.errno = 1146
+
+
 class FakeCursor:
-    """In-memory cursor mimicking Nick's MySQL scribeflow_db.appointments queries."""
+    """In-memory cursor mimicking Nick's MySQL scribeflow_db.appointments queries
+    under least-privilege permissions (SELECT, INSERT, UPDATE, DELETE only)."""
 
     def __init__(self, store):
         self.store = store
@@ -133,14 +140,17 @@ class FakeCursor:
                 if r["id"] == appt_id:
                     r["status"] = "cancelled"
             self._results = []
-        elif low.startswith("create table if not exists appointment_owners"):
-            self.store.setdefault("owners", {})
-            self._results = []
+        elif low.startswith("create "):
+            raise PermissionError("1142 (42000): CREATE command denied to user")
         elif low.startswith("insert into appointment_owners"):
+            if not self.store.get("owners_table_exists", True):
+                raise FakeMySQLTableMissingError()
             appt_id, patient_id = params
             self.store.setdefault("owners", {})[appt_id] = patient_id
             self._results = []
         elif low.startswith("select appointment_id, patient_id from appointment_owners"):
+            if not self.store.get("owners_table_exists", True):
+                raise FakeMySQLTableMissingError()
             owners = self.store.get("owners", {})
             self._results = [
                 {"appointment_id": aid, "patient_id": pid}
@@ -172,12 +182,22 @@ class FakeCursor:
 class FakeMySQLConnection:
     def __init__(self, store):
         self.store = store
+        self._snapshot_rows = [dict(r) for r in store["rows"]]
+        self._snapshot_next_id = store["next_id"]
+        self._snapshot_owners = dict(store.get("owners", {}))
 
     def cursor(self, dictionary=False):
         return FakeCursor(self.store)
 
     def commit(self):
-        pass
+        self._snapshot_rows = [dict(r) for r in self.store["rows"]]
+        self._snapshot_next_id = self.store["next_id"]
+        self._snapshot_owners = dict(self.store.get("owners", {}))
+
+    def rollback(self):
+        self.store["rows"] = [dict(r) for r in self._snapshot_rows]
+        self.store["next_id"] = self._snapshot_next_id
+        self.store["owners"] = dict(self._snapshot_owners)
 
     def close(self):
         pass
@@ -191,7 +211,7 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
         intake_bot._sessions.clear()
         intake_bot._intake_records.clear()
         intake_bot._next_intake_id[0] = 1
-        self.fake_db = {"rows": [], "next_id": 1, "owners": {}}
+        self.fake_db = {"rows": [], "next_id": 1, "owners": {}, "owners_table_exists": True}
         self._db_patcher = patch.object(
             appointments_store,
             "get_db_connection",
@@ -733,6 +753,25 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
         }).get_json()
         self.assertTrue(resched["valid"])
         self.assertIn("rescheduled", resched["reply"].lower())
+
+    def test_missing_appointment_owners_schema_returns_503_and_rolls_back(self):
+        """If sql/schema.sql hasn't created appointment_owners, booking fails cleanly with 503 and rolls back."""
+        self.fake_db["owners_table_exists"] = False
+        self._login("patient_demo", "PatientDemo123!")
+        slot1 = _next_weekday(hour=10, minute=0, days_ahead=2)
+
+        res = self.client.post("/api/bot/book", json={
+            "session_id": "test-missing-schema",
+            "clinician": "Dr. Chen",
+            "datetime": slot1.strftime("%Y-%m-%dT%H:%M"),
+            "reason": "Checkup",
+        })
+        self.assertEqual(res.status_code, 503)
+        data = res.get_json()
+        self.assertIn("schema", data["error"].lower())
+        self.assertIn("appointment_owners", data["error"].lower())
+        # Verify transaction rolled back (no orphaned appointment in appointments table)
+        self.assertEqual(self.fake_db["rows"], [])
 
     def test_front_desk_queue_restricted_to_staff_roles(self):
         # Seed a scheduled appointment for today in MySQL

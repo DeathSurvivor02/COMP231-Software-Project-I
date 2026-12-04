@@ -286,6 +286,17 @@ def _db_unavailable_msg():
     )
 
 
+def _schema_or_db_error_msg(exc):
+    errno = getattr(exc, "errno", None)
+    text = str(exc).lower()
+    if errno == 1146 or "doesn't exist" in text or "no such table" in text:
+        return (
+            "Appointment ownership schema is not initialized (missing 'appointment_owners' table). "
+            "Please run clinical-ai-flask/sql/schema.sql to set up the database."
+        )
+    return _db_unavailable_msg()
+
+
 def _normalize_appt_row(row, owner_patient_id=None):
     dt = _parse_any_datetime(row.get("datetime"))
     resolved_pid = owner_patient_id if owner_patient_id is not None else row.get("patient_id")
@@ -374,16 +385,6 @@ def _insert_appointment(patient_name, clinician, dt, reason, patient_id=None):
 
         if patient_id is not None:
             cursor.execute(
-                "CREATE TABLE IF NOT EXISTS appointment_owners ("
-                "appointment_id INT PRIMARY KEY, "
-                "patient_id INT NOT NULL, "
-                "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, "
-                "CONSTRAINT fk_owner_appointment FOREIGN KEY (appointment_id) "
-                "REFERENCES appointments(id) ON DELETE CASCADE, "
-                "CONSTRAINT chk_owner_patient_id CHECK (patient_id > 0), "
-                "INDEX idx_owner_patient_id (patient_id))"
-            )
-            cursor.execute(
                 "INSERT INTO appointment_owners (appointment_id, patient_id) "
                 "VALUES (%s, %s) ON DUPLICATE KEY UPDATE patient_id = VALUES(patient_id)",
                 (new_id, int(patient_id)),
@@ -397,8 +398,13 @@ def _insert_appointment(patient_name, clinician, dt, reason, patient_id=None):
         )
         row = cursor.fetchone()
         return _normalize_appt_row(row, int(patient_id) if patient_id is not None else None), "", 201, "mysql"
-    except Exception:
-        return None, _db_unavailable_msg(), 503, "mysql_unavailable"
+    except Exception as exc:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None, _schema_or_db_error_msg(exc), 503, "mysql_unavailable"
     finally:
         if cursor is not None:
             try:
@@ -427,24 +433,19 @@ def _assign_appointment_owner(appt_id, patient_id):
             return False, f"Appointment #{appt_id} not found.", 404
 
         cursor.execute(
-            "CREATE TABLE IF NOT EXISTS appointment_owners ("
-            "appointment_id INT PRIMARY KEY, "
-            "patient_id INT NOT NULL, "
-            "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, "
-            "CONSTRAINT fk_owner_appointment FOREIGN KEY (appointment_id) "
-            "REFERENCES appointments(id) ON DELETE CASCADE, "
-            "CONSTRAINT chk_owner_patient_id CHECK (patient_id > 0), "
-            "INDEX idx_owner_patient_id (patient_id))"
-        )
-        cursor.execute(
             "INSERT INTO appointment_owners (appointment_id, patient_id) "
             "VALUES (%s, %s) ON DUPLICATE KEY UPDATE patient_id = VALUES(patient_id)",
             (appt_id, int(patient_id)),
         )
         conn.commit()
         return True, "", 200
-    except Exception:
-        return False, _db_unavailable_msg(), 503
+    except Exception as exc:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return False, _schema_or_db_error_msg(exc), 503
     finally:
         if cursor is not None:
             try:
