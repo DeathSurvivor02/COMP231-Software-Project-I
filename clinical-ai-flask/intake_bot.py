@@ -376,7 +376,12 @@ def _insert_appointment(patient_name, clinician, dt, reason, patient_id=None):
             cursor.execute(
                 "CREATE TABLE IF NOT EXISTS appointment_owners ("
                 "appointment_id INT PRIMARY KEY, "
-                "patient_id INT NOT NULL)"
+                "patient_id INT NOT NULL, "
+                "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, "
+                "CONSTRAINT fk_owner_appointment FOREIGN KEY (appointment_id) "
+                "REFERENCES appointments(id) ON DELETE CASCADE, "
+                "CONSTRAINT chk_owner_patient_id CHECK (patient_id > 0), "
+                "INDEX idx_owner_patient_id (patient_id))"
             )
             cursor.execute(
                 "INSERT INTO appointment_owners (appointment_id, patient_id) "
@@ -394,6 +399,52 @@ def _insert_appointment(patient_name, clinician, dt, reason, patient_id=None):
         return _normalize_appt_row(row, int(patient_id) if patient_id is not None else None), "", 201, "mysql"
     except Exception:
         return None, _db_unavailable_msg(), 503, "mysql_unavailable"
+    finally:
+        if cursor is not None:
+            try:
+                cursor.close()
+            except Exception:
+                pass
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _assign_appointment_owner(appt_id, patient_id):
+    """Associate an existing appointment with a verified patient_id in MySQL."""
+    if not hasattr(appointments_store, "get_db_connection"):
+        return False, _db_unavailable_msg(), 503
+
+    conn = None
+    cursor = None
+    try:
+        conn = appointments_store.get_db_connection()
+        cursor = conn.cursor(dictionary=True)
+        cursor.execute("SELECT id FROM appointments WHERE id = %s", (appt_id,))
+        if not cursor.fetchone():
+            return False, f"Appointment #{appt_id} not found.", 404
+
+        cursor.execute(
+            "CREATE TABLE IF NOT EXISTS appointment_owners ("
+            "appointment_id INT PRIMARY KEY, "
+            "patient_id INT NOT NULL, "
+            "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, "
+            "CONSTRAINT fk_owner_appointment FOREIGN KEY (appointment_id) "
+            "REFERENCES appointments(id) ON DELETE CASCADE, "
+            "CONSTRAINT chk_owner_patient_id CHECK (patient_id > 0), "
+            "INDEX idx_owner_patient_id (patient_id))"
+        )
+        cursor.execute(
+            "INSERT INTO appointment_owners (appointment_id, patient_id) "
+            "VALUES (%s, %s) ON DUPLICATE KEY UPDATE patient_id = VALUES(patient_id)",
+            (appt_id, int(patient_id)),
+        )
+        conn.commit()
+        return True, "", 200
+    except Exception:
+        return False, _db_unavailable_msg(), 503
     finally:
         if cursor is not None:
             try:
@@ -567,9 +618,7 @@ def _can_access_appointment(appt, state, auth):
         return True
     if auth["is_authenticated_patient"]:
         owner_id = appt.get("patient_id")
-        if owner_id is not None:
-            return str(owner_id) == str(auth["user_id"])
-        return appt["patient_name"].strip().lower() == auth["patient_name"].lower()
+        return owner_id is not None and str(owner_id) == str(auth["user_id"])
     return False
 
 
@@ -2147,6 +2196,36 @@ def quick_book_appointment():
         "appointments": visible_appts,
         "appointment_backend": backend,
     }), 201
+
+
+@intake_bot_bp.route("/api/bot/appointments/<int:appt_id>/assign-owner", methods=["POST"])
+def assign_appointment_owner_route(appt_id):
+    """Allow authorized clinic staff to link an external appointment to a patient_id."""
+    auth = _get_auth_context()
+    if not auth["is_staff"]:
+        return jsonify({
+            "error": "Access denied: Only authorized clinic staff can assign appointment ownership.",
+            "access_denied": True,
+        }), 403
+
+    data = request.get_json(silent=True) or {}
+    raw_pid = data.get("patient_id")
+    try:
+        patient_id = int(raw_pid)
+        if patient_id <= 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        return jsonify({"error": "patient_id must be a positive integer."}), 400
+
+    ok, err, status_code = _assign_appointment_owner(appt_id, patient_id)
+    if not ok:
+        return jsonify({"error": err}), status_code
+
+    return jsonify({
+        "success": True,
+        "appointment_id": appt_id,
+        "patient_id": patient_id,
+    }), 200
 
 
 @intake_bot_bp.route("/api/bot/intakes", methods=["GET"])
