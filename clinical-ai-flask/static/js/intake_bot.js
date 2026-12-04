@@ -12,7 +12,8 @@ const intakeProgress = document.getElementById('intake-progress');
 const progressCount = document.getElementById('progress-count');
 const progressSteps = document.getElementById('progress-steps');
 const modeTabs = document.querySelectorAll('.mode-tab');
-const demoChips = document.querySelectorAll('.demo-chip');
+const demoChecksLabel = document.getElementById('demo-checks-label');
+const demoChecksButtons = document.getElementById('demo-checks-buttons');
 
 const summaryStatus = document.getElementById('summary-status');
 const sumFields = {
@@ -33,6 +34,8 @@ const qbDatetime = document.getElementById('qb-datetime');
 const qbReason = document.getElementById('qb-reason');
 const qbFeedback = document.getElementById('qb-feedback');
 const slotPills = document.getElementById('slot-pills');
+const syncedApptsList = document.getElementById('synced-appts-list');
+const backendPill = document.getElementById('backend-pill');
 
 const INTAKE_ORDER = [
     'patient_name',
@@ -41,6 +44,21 @@ const INTAKE_ORDER = [
     'associated_symptoms',
     'medical_history',
 ];
+
+const MODE_DEMO_CHIPS = {
+    intake: [
+        { label: 'Test Blank Input', msg: '' },
+        { label: 'Test Vague Answer', msg: 'idk' },
+        { label: 'Test Safety Guardrail', msg: 'What medicine should I take?' },
+    ],
+    receptionist: [
+        { label: 'Supported Features', msg: 'What appointment features do you support?' },
+        { label: 'Check Appointments', msg: 'Check my appointments' },
+        { label: 'Unsupported Service (MRI)', msg: 'Can I book an MRI scan?' },
+        { label: 'Unsupported Doctor', msg: 'Book an appointment with Dr. House' },
+        { label: 'Test Safety Guardrail', msg: 'Can you prescribe antibiotics?' },
+    ],
+};
 
 let currentMode = 'intake';
 
@@ -53,10 +71,36 @@ function esc(str) {
 function tagClass(tag) {
     if (!tag) return '';
     const lower = tag.toLowerCase();
-    if (lower.includes('guardrail') || lower.includes('conflict')) return 'danger';
+    if (
+        lower.includes('guardrail') ||
+        lower.includes('conflict') ||
+        lower.includes('emergency') ||
+        lower.includes('unsupported')
+    ) {
+        return 'danger';
+    }
     if (lower.includes('validation')) return 'warn';
-    if (lower.includes('complete') || lower.includes('confirm')) return 'success';
+    if (
+        lower.includes('complete') ||
+        lower.includes('confirm') ||
+        lower.includes('rescheduled')
+    ) {
+        return 'success';
+    }
     return '';
+}
+
+function formatApptDate(dtStr) {
+    if (!dtStr) return '';
+    const normalized = String(dtStr).replace(' ', 'T');
+    const parsed = new Date(normalized);
+    if (Number.isNaN(parsed.getTime())) return dtStr;
+    return parsed.toLocaleString([], {
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+    });
 }
 
 function renderMessages(messages) {
@@ -125,6 +169,19 @@ function renderQuickReplies(chips) {
     )).join('');
 }
 
+function renderDemoChips(mode) {
+    if (!demoChecksButtons) return;
+    const chips = MODE_DEMO_CHIPS[mode] || MODE_DEMO_CHIPS.intake;
+    if (demoChecksLabel) {
+        demoChecksLabel.textContent = mode === 'intake'
+            ? 'Validation checks:'
+            : 'Receptionist checks:';
+    }
+    demoChecksButtons.innerHTML = chips.map((c) => (
+        `<button type="button" class="demo-chip" data-test-msg="${esc(c.msg)}">${esc(c.label)}</button>`
+    )).join('');
+}
+
 function renderReceipt(receipt) {
     if (!receipt) {
         receiptCard.hidden = true;
@@ -146,7 +203,32 @@ function renderOpenSlots(slots) {
     )).join('');
 }
 
+function renderSyncedAppointments(appointments, backend) {
+    if (backendPill) {
+        backendPill.textContent = backend === 'mysql' ? 'MySQL Synced' : 'Demo Sync';
+    }
+    if (!syncedApptsList) return;
+    if (!appointments || !appointments.length) {
+        syncedApptsList.innerHTML = '<li class="synced-empty">No appointments booked yet.</li>';
+        return;
+    }
+    const recent = [...appointments].reverse().slice(0, 5);
+    syncedApptsList.innerHTML = recent.map((a) => {
+        const isCancelled = a.status === 'cancelled';
+        return `
+            <li class="synced-appt-item">
+                <div class="synced-appt-main">
+                    <strong>#${esc(a.id)} ${esc(a.patient_name)}</strong>
+                    <div class="synced-appt-sub">${esc(a.clinician)} • ${esc(formatApptDate(a.datetime))}</div>
+                </div>
+                <span class="synced-status ${isCancelled ? 'cancelled' : ''}">${esc(a.status)}</span>
+            </li>
+        `;
+    }).join('');
+}
+
 function syncModeUI(mode) {
+    const modeChanged = mode !== currentMode;
     currentMode = mode;
     modeTabs.forEach((tab) => {
         const isActive = tab.dataset.mode === mode;
@@ -156,7 +238,10 @@ function syncModeUI(mode) {
     intakeProgress.hidden = (mode !== 'intake');
     chatInput.placeholder = mode === 'intake'
         ? 'Type your intake answer...'
-        : 'Ask about clinic hours, location, or book/cancel an appointment...';
+        : 'Ask about supported features, clinic hours, or book/reschedule/cancel...';
+    if (modeChanged || (demoChecksButtons && !demoChecksButtons.children.length)) {
+        renderDemoChips(mode);
+    }
 }
 
 function applyPayload(data) {
@@ -167,6 +252,7 @@ function applyPayload(data) {
     renderQuickReplies(data.quick_replies);
     renderOpenSlots(data.available_slots);
     renderReceipt(data.last_receipt);
+    renderSyncedAppointments(data.appointments, data.appointment_backend);
 }
 
 async function loadState() {
@@ -174,6 +260,7 @@ async function loadState() {
         const res = await fetch('/api/bot/state');
         if (!res.ok) throw new Error('Failed to load bot state');
         const data = await res.json();
+        renderDemoChips(data.mode || currentMode);
         applyPayload(data);
     } catch (err) {
         console.error(err);
@@ -248,11 +335,13 @@ quickRepliesEl.addEventListener('click', (e) => {
     sendMessage(label);
 });
 
-demoChips.forEach((chip) => {
-    chip.addEventListener('click', () => {
+if (demoChecksButtons) {
+    demoChecksButtons.addEventListener('click', (e) => {
+        const chip = e.target.closest('.demo-chip');
+        if (!chip) return;
         sendMessage(chip.dataset.testMsg ?? '');
     });
-});
+}
 
 modeTabs.forEach((tab) => {
     tab.addEventListener('click', () => switchMode(tab.dataset.mode));
@@ -296,6 +385,7 @@ quickBookForm.addEventListener('submit', async (e) => {
         renderMessages(data.messages);
         renderOpenSlots(data.available_slots);
         renderReceipt(data.receipt);
+        renderSyncedAppointments(data.appointments, data.appointment_backend);
         qbFeedback.textContent = `Confirmed (${data.receipt.confirmation_code}) and synced with Front Desk.`;
     } catch (err) {
         console.error(err);

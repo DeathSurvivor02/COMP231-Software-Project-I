@@ -102,17 +102,19 @@
                     <div class="quick-replies" id="quick-replies"></div>
                 </div>
 
-                <div class="demo-checks-bar">
-                    <span class="chips-label">Validation checks:</span>
-                    <button type="button" class="demo-chip" data-test-msg="">
-                        Test Blank Input
-                    </button>
-                    <button type="button" class="demo-chip" data-test-msg="idk">
-                        Test Vague Answer
-                    </button>
-                    <button type="button" class="demo-chip" data-test-msg="What medicine should I take?">
-                        Test Safety Guardrail
-                    </button>
+                <div class="demo-checks-bar" id="demo-checks-bar">
+                    <span class="chips-label" id="demo-checks-label">Validation checks:</span>
+                    <div class="demo-checks-buttons" id="demo-checks-buttons">
+                        <button type="button" class="demo-chip" data-test-msg="">
+                            Test Blank Input
+                        </button>
+                        <button type="button" class="demo-chip" data-test-msg="idk">
+                            Test Vague Answer
+                        </button>
+                        <button type="button" class="demo-chip" data-test-msg="What medicine should I take?">
+                            Test Safety Guardrail
+                        </button>
+                    </div>
                 </div>
 
                 <form class="chat-input-bar" id="chat-form" novalidate>
@@ -223,6 +225,16 @@
                     <div class="open-slots-wrap">
                         <span class="chips-label">Next open clinic slots (click to fill):</span>
                         <div class="slot-pills" id="slot-pills"></div>
+                    </div>
+
+                    <div class="synced-appts-wrap">
+                        <div class="synced-appts-head">
+                            <span class="chips-label">Synced appointments (Front Desk):</span>
+                            <span class="backend-pill" id="backend-pill">MySQL / Live</span>
+                        </div>
+                        <ul class="synced-appts-list" id="synced-appts-list">
+                            <li class="synced-empty">No appointments booked yet.</li>
+                        </ul>
                     </div>
                 </section>
             </aside>
