@@ -306,10 +306,12 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
         slot1 = _next_weekday(hour=10, minute=0, days_ahead=2)
         slot2 = _next_weekday(hour=14, minute=30, days_ahead=3)
 
+        # Log in as patient_demo (id=3 -> Elena Rostova)
+        self._login("patient_demo", "PatientDemo123!")
+
         # 1. Book via Receptionist chat -> saved directly in Nick's MySQL table
         self.client.post("/api/bot/mode", json={"session_id": sid, "mode": "receptionist"})
         self.client.post("/api/bot/message", json={"session_id": sid, "message": "Book an appointment"})
-        self.client.post("/api/bot/message", json={"session_id": sid, "message": "Sarah Jenkins"})
         self.client.post("/api/bot/message", json={"session_id": sid, "message": "Dr. Chen"})
         self.client.post("/api/bot/message", json={
             "session_id": sid, "message": slot1.strftime("%Y-%m-%dT%H:%M")
@@ -325,15 +327,15 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
         # Verify Nick's GET /api/appointments returns the booking
         nick_appts = self.client.get("/api/appointments").get_json()
         self.assertEqual(len(nick_appts), 1)
-        self.assertEqual(nick_appts[0]["patient_name"], "Sarah Jenkins")
+        self.assertEqual(nick_appts[0]["patient_name"], "Elena Rostova")
         self.assertEqual(nick_appts[0]["datetime"], slot1.strftime("%Y-%m-%d %H:%M:%S"))
 
-        # Verify session owner can see her own booking
+        # Verify authenticated patient can see her own booking
         lookup = self.client.post("/api/bot/message", json={
             "session_id": sid, "message": "Check my appointments"
         }).get_json()
         self.assertTrue(lookup["supported"])
-        self.assertIn("Sarah Jenkins", lookup["reply"])
+        self.assertIn("Elena Rostova", lookup["reply"])
 
         # 2. Nick's Front Desk creates a second appointment for another clinician/time ->
         #    conflict check blocks double-booking that slot via chatbot
@@ -348,13 +350,13 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
 
         conflict_res = self.client.post("/api/bot/book", json={
             "session_id": sid,
-            "patient_name": "Sarah Jenkins",
+            "patient_name": "Elena Rostova",
             "clinician": "Dr. Patel",
             "datetime": fd_slot.strftime("%Y-%m-%dT%H:%M"),
         })
         self.assertEqual(conflict_res.status_code, 409)
 
-        # 3. Reschedule #1 (Sarah's own booking) via Receptionist chat -> reflected in Nick's API
+        # 3. Reschedule #1 (Elena's own booking) via Receptionist chat -> reflected in Nick's API
         resched = self.client.post("/api/bot/message", json={
             "session_id": sid,
             "message": f"reschedule #1 to {slot2.strftime('%Y-%m-%dT%H:%M')}",
@@ -370,6 +372,110 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
         self.assertIn("cancelled", cancel["reply"].lower())
         after_cancel = self.client.get("/api/appointments").get_json()
         self.assertEqual(after_cancel[0]["status"], "cancelled")
+
+    def test_reschedule_explicit_calendar_date_parsing_regression(self):
+        """Regression test for Haris's bug: 'Reschedule #1 to December 7, 2026 at 10:00 AM'."""
+        self._login("patient_demo", "PatientDemo123!")
+        sid = "test-date-parsing"
+
+        initial_dt = _next_weekday(hour=13, minute=0, days_ahead=1)
+        target_dt = _next_weekday(hour=10, minute=0, days_ahead=3)
+        # Ensure target_dt is strictly different from tomorrow
+        if target_dt.date() == (datetime.now() + timedelta(days=1)).date():
+            target_dt = _next_weekday(hour=10, minute=0, days_ahead=4)
+
+        self.client.post("/api/appointments", json={
+            "patient_name": "Elena Rostova",
+            "clinician": "Dr. Patel",
+            "datetime": initial_dt.strftime("%Y-%m-%dT%H:%M"),
+            "reason": "Follow-up",
+        })
+
+        self.client.post("/api/bot/mode", json={"session_id": sid, "mode": "receptionist"})
+
+        # Test 'Month Day, Year at 10:00 AM' (exact format Haris tested)
+        natural_date_str = f"{target_dt.strftime('%B')} {target_dt.day}, {target_dt.year} at 10:00 AM"
+        res = self.client.post("/api/bot/message", json={
+            "session_id": sid,
+            "message": f"Reschedule #1 to {natural_date_str}",
+        }).get_json()
+        self.assertTrue(res["valid"])
+        self.assertIn("rescheduled", res["reply"].lower())
+        appts = self.client.get("/api/appointments").get_json()
+        self.assertEqual(appts[0]["datetime"], target_dt.strftime("%Y-%m-%d 10:00:00"))
+
+        # Test abbreviated month + ordinal ('Dec 7th at 2:30 PM')
+        target_dt2 = _next_weekday(hour=14, minute=30, days_ahead=5)
+        abbrev_str = f"{target_dt2.strftime('%b')} {target_dt2.day}th, {target_dt2.year} at 2:30 PM"
+        res2 = self.client.post("/api/bot/message", json={
+            "session_id": sid,
+            "message": f"Reschedule #1 to {abbrev_str}",
+        }).get_json()
+        self.assertTrue(res2["valid"])
+        appts2 = self.client.get("/api/appointments").get_json()
+        self.assertEqual(appts2[0]["datetime"], target_dt2.strftime("%Y-%m-%d 14:30:00"))
+
+        # Test invalid calendar date or missing date does NOT silently fall back to tomorrow
+        bad_res = self.client.post("/api/bot/message", json={
+            "session_id": sid,
+            "message": "Reschedule #1 to February 30, 2027 at 10:00 AM",
+        }).get_json()
+        self.assertFalse(bad_res["valid"])
+        appts_after_bad = self.client.get("/api/appointments").get_json()
+        self.assertEqual(appts_after_bad[0]["datetime"], target_dt2.strftime("%Y-%m-%d 14:30:00"))
+
+        no_date_res = self.client.post("/api/bot/message", json={
+            "session_id": sid,
+            "message": "Reschedule #1 to 10:00 AM",
+        }).get_json()
+        self.assertFalse(no_date_res["valid"])
+
+    def test_anonymous_user_cannot_view_reschedule_or_cancel_by_id_regression(self):
+        """Regression test: logged-out users cannot view, reschedule, or cancel by ID—even in same session."""
+        slot1 = _next_weekday(hour=13, minute=0, days_ahead=1)
+        slot2 = _next_weekday(hour=10, minute=0, days_ahead=3)
+        anon_sid = "test-anon-regression"
+
+        # Anonymous user creates #1 for John Doe
+        book_res = self.client.post("/api/bot/book", json={
+            "session_id": anon_sid,
+            "patient_name": "John Doe",
+            "clinician": "Dr. Patel",
+            "datetime": slot1.strftime("%Y-%m-%dT%H:%M"),
+            "reason": "Consultation",
+        })
+        self.assertEqual(book_res.status_code, 201)
+
+        # Still logged out, anonymous user tries to reschedule #1, cancel #1, and check #1
+        self.client.post("/api/bot/mode", json={"session_id": anon_sid, "mode": "receptionist"})
+
+        resched_res = self.client.post("/api/bot/message", json={
+            "session_id": anon_sid,
+            "message": f"Reschedule #1 to {slot2.strftime('%B')} {slot2.day}, {slot2.year} at 10:00 AM",
+        }).get_json()
+        self.assertTrue(resched_res["access_denied"])
+        self.assertFalse(resched_res["valid"])
+        self.assertIn("please log in", resched_res["reply"].lower())
+
+        cancel_res = self.client.post("/api/bot/message", json={
+            "session_id": anon_sid,
+            "message": "Cancel #1",
+        }).get_json()
+        self.assertTrue(cancel_res["access_denied"])
+        self.assertFalse(cancel_res["valid"])
+
+        lookup_res = self.client.post("/api/bot/message", json={
+            "session_id": anon_sid,
+            "message": "Check #1",
+        }).get_json()
+        self.assertTrue(lookup_res["access_denied"])
+        self.assertFalse(lookup_res["valid"])
+
+        # Verify appointment #1 in MySQL is completely unchanged
+        appts = self.client.get("/api/appointments").get_json()
+        self.assertEqual(len(appts), 1)
+        self.assertEqual(appts[0]["datetime"], slot1.strftime("%Y-%m-%d %H:%M:%S"))
+        self.assertEqual(appts[0]["status"], "scheduled")
 
     def test_mysql_failure_never_confirms_unsaved_appointment(self):
         sid = "test-mysql-outage"

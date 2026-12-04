@@ -542,7 +542,7 @@ def _can_access_appointment(appt, state, auth):
         return True
     if auth["is_authenticated_patient"]:
         return appt["patient_name"].strip().lower() == auth["patient_name"].lower()
-    return appt["id"] in state["owned_appointment_ids"]
+    return False
 
 
 def _visible_appointments_for_caller(all_appts, state, auth):
@@ -928,15 +928,88 @@ def _match_clinician(text):
     return ""
 
 
+MONTH_MAP = {
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+
+_MONTH_NAMES_RE = (
+    r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+    r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?"
+)
+
+
+def _extract_explicit_date(lowered):
+    """Extract an explicit calendar date (e.g. 'December 7, 2026', '2026-12-07', '12/07/2026')."""
+    # Month Day[, Year] e.g. 'december 7, 2026' or 'dec 7th'
+    m1 = re.search(rf"\b({_MONTH_NAMES_RE})\s+(\d{{1,2}})(?:st|nd|rd|th)?(?:\s*,?\s*(\d{{4}}))?\b", lowered)
+    if m1:
+        month = MONTH_MAP[m1.group(1)]
+        day = int(m1.group(2))
+        year = int(m1.group(3)) if m1.group(3) else datetime.now().year
+        try:
+            return datetime(year, month, day).date(), True
+        except ValueError:
+            return None, True
+
+    # Day Month [Year] e.g. '7 december 2026'
+    m2 = re.search(rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+({_MONTH_NAMES_RE})(?:\s*,?\s*(\d{{4}}))?\b", lowered)
+    if m2:
+        day = int(m2.group(1))
+        month = MONTH_MAP[m2.group(2)]
+        year = int(m2.group(3)) if m2.group(3) else datetime.now().year
+        try:
+            return datetime(year, month, day).date(), True
+        except ValueError:
+            return None, True
+
+    # ISO date e.g. '2026-12-07'
+    m3 = re.search(r"\b(\d{4})-(\d{2})-(\d{2})\b", lowered)
+    if m3:
+        try:
+            return datetime(int(m3.group(1)), int(m3.group(2)), int(m3.group(3))).date(), True
+        except ValueError:
+            return None, True
+
+    # Slash date e.g. '12/07/2026' or '12/7'
+    m4 = re.search(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{4}))?\b", lowered)
+    if m4:
+        month = int(m4.group(1))
+        day = int(m4.group(2))
+        year = int(m4.group(3)) if m4.group(3) else datetime.now().year
+        try:
+            return datetime(year, month, day).date(), True
+        except ValueError:
+            return None, True
+
+    return None, False
+
+
 def _parse_natural_datetime(text):
-    """Parse ISO strings or common conversational date/time phrases."""
+    """Parse ISO strings, explicit calendar dates, or relative date/time phrases."""
     iso_match = re.search(r"\b(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?)\b", text)
     if iso_match:
         return iso_match.group(1).replace(" ", "T")[:16]
 
     lowered = text.lower()
     target_date = None
-    if "today" in lowered:
+
+    explicit_date, saw_explicit = _extract_explicit_date(lowered)
+    if saw_explicit:
+        if explicit_date is None:
+            return ""
+        target_date = explicit_date
+    elif "today" in lowered:
         target_date = datetime.now().date()
     elif "tomorrow" in lowered:
         target_date = (datetime.now() + timedelta(days=1)).date()
@@ -952,10 +1025,13 @@ def _parse_natural_datetime(text):
                 target_date = (datetime.now() + timedelta(days=delta)).date()
                 break
 
+    if not target_date:
+        return ""
+
     time_match = re.search(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b", lowered)
     if not time_match:
         time_match_24 = re.search(r"\b([01]?\d|2[0-3]):([0-5]\d)\b", lowered)
-        if time_match_24 and target_date:
+        if time_match_24:
             hour = int(time_match_24.group(1))
             minute = int(time_match_24.group(2))
             return datetime(target_date.year, target_date.month, target_date.day, hour, minute).strftime("%Y-%m-%dT%H:%M")
@@ -968,9 +1044,6 @@ def _parse_natural_datetime(text):
         hour = 0 if meridiem == "am" else 12
     elif meridiem == "pm":
         hour += 12
-
-    if not target_date:
-        target_date = (datetime.now() + timedelta(days=1)).date()
 
     return datetime(target_date.year, target_date.month, target_date.day, hour, minute).strftime("%Y-%m-%dT%H:%M")
 
@@ -1429,11 +1502,19 @@ def _handle_receptionist_message(state, text, auth):
 
     # Appointment lookup (strictly scoped to caller's authorized appointments)
     if _is_appointment_lookup(cleaned):
+        if auth["role"] == "anonymous":
+            return (
+                "Access Denied: Please log in to view, reschedule, or cancel appointments.",
+                False,
+                "Access Denied",
+                False,
+                True,
+            )
         all_appts, backend = _fetch_appointments()
         if all_appts is None or backend == "mysql_unavailable":
             return _db_unavailable_msg(), False, "Database Unavailable", True, False
 
-        id_match = re.search(r"#(\d+)\b", cleaned)
+        id_match = re.search(r"(?:#|\bappointment\s+|\bid\s+)(\d+)\b", cleaned, re.IGNORECASE)
         if id_match:
             appt_id = int(id_match.group(1))
             match = next((a for a in all_appts if a["id"] == appt_id), None)
@@ -1516,13 +1597,21 @@ def _handle_receptionist_message(state, text, auth):
             False,
         )
 
-    # Cancel appointment action (enforces ownership)
+    # Cancel appointment action (enforces authentication & ownership)
     if "cancel" in lowered:
+        if auth["role"] == "anonymous":
+            return (
+                "Access Denied: Please log in to cancel an appointment.",
+                False,
+                "Access Denied",
+                False,
+                True,
+            )
         all_appts, backend = _fetch_appointments()
         if all_appts is None or backend == "mysql_unavailable":
             return _db_unavailable_msg(), False, "Database Unavailable", True, False
 
-        id_match = re.search(r"#?(\d+)", cleaned)
+        id_match = re.search(r"(?:#|\bappointment\s+|\bid\s+)(\d+)\b", cleaned, re.IGNORECASE)
         if id_match:
             appt_id = int(id_match.group(1))
             target = next((a for a in all_appts if a["id"] == appt_id), None)
@@ -1600,14 +1689,22 @@ def _handle_receptionist_message(state, text, auth):
             False,
         )
 
-    # Reschedule appointment action (enforces ownership)
+    # Reschedule appointment action (enforces authentication & ownership)
     if "reschedule" in lowered:
+        if auth["role"] == "anonymous":
+            return (
+                "Access Denied: Please log in to reschedule an appointment.",
+                False,
+                "Access Denied",
+                False,
+                True,
+            )
         all_appts, backend = _fetch_appointments()
         if all_appts is None or backend == "mysql_unavailable":
             return _db_unavailable_msg(), False, "Database Unavailable", True, False
 
         target = None
-        id_match = re.search(r"#?(\d+)", cleaned)
+        id_match = re.search(r"(?:#|\bappointment\s+|\bid\s+)(\d+)\b", cleaned, re.IGNORECASE)
         if id_match:
             appt_id = int(id_match.group(1))
             target = next((a for a in all_appts if a["id"] == appt_id), None)
