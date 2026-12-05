@@ -110,6 +110,28 @@ def reschedule_appointment(appt_id):
         conn.close()
         return jsonify({"error": "datetime must be ISO 8601"}), 400
 
+
+    # Check whether another appointment already uses this time
+    cursor.execute(
+        """
+        SELECT id FROM appointments
+        WHERE clinician = %s
+        AND datetime = %s
+        AND status = 'scheduled'
+        AND id != %s
+        """,
+        (
+            appt["clinician"],
+            new_dt.strftime("%Y-%m-%d %H:%M:%S"),
+            appt_id
+        )
+    )
+
+    if cursor.fetchone():
+        cursor.close()
+        conn.close()
+        return jsonify({"error": "Clinician already booked at that time"}), 409
+
     # Update the appointment
     cursor.execute(
         'UPDATE appointments SET datetime = %s, reason = %s WHERE id = %s',
