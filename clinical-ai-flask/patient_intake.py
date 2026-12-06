@@ -15,6 +15,7 @@
 
 from datetime import datetime, date
 from typing import Any, Dict, List, Optional
+
 from flask import (
     Blueprint,
     flash,
@@ -23,6 +24,16 @@ from flask import (
     render_template,
     request,
     url_for,
+    session
+)
+
+from auth import (
+    role_required,
+    can_access_current_patient,
+    filter_patient_records,
+    ROLE_PATIENT,
+    ROLE_CLINICIAN,
+    ROLE_FRONTDESK
 )
 
 patient_intake_bp = Blueprint("patient_intake", __name__)
@@ -135,187 +146,447 @@ VALID_STATUSES = ("Pending", "In Progress", "Completed")
 # HELPER FUNCTIONS
 # ============================================================
 
+
+VALID_STATUSES = ("Pending", "In Progress", "Completed")
+
+
+# ============================================================
+# HELPER FUNCTIONS
+# ============================================================
+
 def get_statistics() -> Dict[str, int]:
-    """Compute dashboard summary counts."""
-    total_patients = len(_patients)
-    total_intakes = len(_intakes)
-    pending = sum(1 for i in _intakes if i["intake_status"] == "Pending")
-    in_progress = sum(1 for i in _intakes if i["intake_status"] == "In Progress")
-    completed = sum(1 for i in _intakes if i["intake_status"] == "Completed")
+    """Compute statistics for authorized records only."""
+
+    patients = filter_patient_records(_patients)
+    intakes = filter_patient_records(_intakes)
+
     return {
-        "total_patients": total_patients,
-        "total_intakes": total_intakes,
-        "pending_intakes": pending,
-        "in_progress_intakes": in_progress,
-        "completed_intakes": completed,
+        "total_patients": len(patients),
+        "total_intakes": len(intakes),
+
+        "pending_intakes": sum(
+            1 for i in intakes
+            if i["intake_status"] == "Pending"
+        ),
+
+        "in_progress_intakes": sum(
+            1 for i in intakes
+            if i["intake_status"] == "In Progress"
+        ),
+
+        "completed_intakes": sum(
+            1 for i in intakes
+            if i["intake_status"] == "Completed"
+        )
     }
 
 
-def find_patient_by_id(patient_id: int) -> Optional[Dict[str, Any]]:
-    return next((p for p in _patients if p["patient_id"] == patient_id), None)
+def find_patient_by_id(
+    patient_id: int
+) -> Optional[Dict[str, Any]]:
+
+    return next(
+        (
+            p for p in _patients
+            if p["patient_id"] == patient_id
+        ),
+        None
+    )
 
 
-def find_intake_by_id(intake_id: int) -> Optional[Dict[str, Any]]:
-    return next((i for i in _intakes if i["intake_id"] == intake_id), None)
+def find_intake_by_id(
+    intake_id: int
+) -> Optional[Dict[str, Any]]:
+
+    return next(
+        (
+            i for i in _intakes
+            if i["intake_id"] == intake_id
+        ),
+        None
+    )
 
 
 # ============================================================
 # REST API ENDPOINTS
+# SIENNA - PATIENT RECORD AUTHORIZATION
 # ============================================================
 
 @patient_intake_bp.route("/api/patients", methods=["GET"])
+@role_required(ROLE_PATIENT, ROLE_CLINICIAN)
 def api_get_patients():
-    """List all registered patients."""
-    return jsonify({"success": True, "count": len(_patients), "patients": _patients}), 200
+
+    patients = filter_patient_records(_patients)
+
+    return jsonify({
+        "success": True,
+        "count": len(patients),
+        "patients": patients
+    }), 200
 
 
 @patient_intake_bp.route("/api/patients", methods=["POST"])
+@role_required(ROLE_FRONTDESK)
 def api_create_patient():
-    """Register a new patient with demographic details."""
-    data = request.get_json(silent=True) or {}
+
+    data = request.get_json(silent=True)
+
+    if not isinstance(data, dict):
+        return jsonify({"error": "JSON object required"}), 400
+
     first_name = str(data.get("first_name", "")).strip()
     last_name = str(data.get("last_name", "")).strip()
     dob_str = str(data.get("date_of_birth", "")).strip()
 
     if not first_name or not last_name or not dob_str:
-        return jsonify({"success": False, "error": "first_name, last_name, and date_of_birth are required."}), 400
+
+        return jsonify({
+            "success": False,
+            "error": "first_name, last_name, and date_of_birth are required."
+        }), 400
 
     try:
-        parsed_dob = datetime.strptime(dob_str, "%Y-%m-%d").date()
+
+        parsed_dob = datetime.strptime(
+            dob_str, "%Y-%m-%d"
+        ).date()
+
         if parsed_dob > date.today():
-            return jsonify({"success": False, "error": "Date of birth cannot be in the future."}), 400
+
+            return jsonify({
+                "success": False,
+                "error": "Date of birth cannot be in the future."
+            }), 400
+
     except ValueError:
-        return jsonify({"success": False, "error": "date_of_birth must follow YYYY-MM-DD format."}), 400
+
+        return jsonify({
+            "success": False,
+            "error": "date_of_birth must follow YYYY-MM-DD format."
+        }), 400
 
     new_patient = {
         "patient_id": _next_patient_id[0],
         "first_name": first_name,
         "last_name": last_name,
         "date_of_birth": dob_str,
-        "sex": str(data.get("sex", "")).strip() or "Not Specified",
+
+        "sex": str(
+            data.get("sex", "")
+        ).strip() or "Not Specified",
+
         "phone": str(data.get("phone", "")).strip(),
         "email": str(data.get("email", "")).strip(),
         "address": str(data.get("address", "")).strip(),
-        "emergency_contact_name": str(data.get("emergency_contact_name", "")).strip(),
-        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+
+        "emergency_contact_name": str(
+            data.get("emergency_contact_name", "")
+        ).strip(),
+
+        "created_at": datetime.now().strftime(
+            "%Y-%m-%d %H:%M:%S"
+        )
     }
+
     _next_patient_id[0] += 1
+
     _patients.append(new_patient)
-    return jsonify({"success": True, "patient": new_patient}), 201
+
+    return jsonify({
+        "success": True,
+        "patient": new_patient
+    }), 201
 
 
 @patient_intake_bp.route("/api/intakes", methods=["GET"])
+@role_required(ROLE_PATIENT, ROLE_CLINICIAN)
 def api_get_intakes():
-    """List all intake records, optionally filtered by status."""
+
+    intakes = filter_patient_records(_intakes)
+
     status_filter = request.args.get("status")
+
     if status_filter:
-        filtered = [i for i in _intakes if i["intake_status"].lower() == status_filter.lower()]
-        return jsonify({"success": True, "count": len(filtered), "intakes": filtered}), 200
-    return jsonify({"success": True, "count": len(_intakes), "intakes": _intakes}), 200
+
+        intakes = [
+            i for i in intakes
+            if i["intake_status"].lower()
+            == status_filter.lower()
+        ]
+
+    return jsonify({
+        "success": True,
+        "count": len(intakes),
+        "intakes": intakes
+    }), 200
 
 
 @patient_intake_bp.route("/api/intakes", methods=["POST"])
+@role_required(ROLE_PATIENT)
 def api_create_intake():
-    """Create a new patient intake record."""
-    data = request.get_json(silent=True) or {}
+
+    data = request.get_json(silent=True)
+
+    if not isinstance(data, dict):
+        return jsonify({"error": "JSON object required"}), 400
+
     patient_id = data.get("patient_id")
     reason = str(data.get("reason_for_visit", "")).strip()
 
     if not patient_id or not reason:
-        return jsonify({"success": False, "error": "patient_id and reason_for_visit are required."}), 400
 
-    patient = find_patient_by_id(int(patient_id))
+        return jsonify({
+            "success": False,
+            "error": "patient_id and reason_for_visit are required."
+        }), 400
+
+    try:
+
+        patient_id = int(patient_id)
+
+    except (TypeError, ValueError):
+
+        return jsonify({
+            "success": False,
+            "error": "Invalid patient ID."
+        }), 400
+
+    # SIENNA - Prevent submission for another patient
+
+    if not can_access_current_patient(patient_id):
+
+        return jsonify({
+            "success": False,
+            "error": "Access denied."
+        }), 403
+
+    patient = find_patient_by_id(patient_id)
+
     if not patient:
-        return jsonify({"success": False, "error": f"Patient with ID {patient_id} does not exist."}), 404
 
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        return jsonify({
+            "success": False,
+            "error": "Patient profile not found."
+        }), 404
+
+    now_str = datetime.now().strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+
     new_intake = {
         "intake_id": _next_intake_id[0],
         "patient_id": patient["patient_id"],
-        "patient_name": f"{patient['first_name']} {patient['last_name']}",
+
+        "patient_name": (
+            f"{patient['first_name']} {patient['last_name']}"
+        ),
+
         "first_name": patient["first_name"],
         "last_name": patient["last_name"],
         "date_of_birth": patient["date_of_birth"],
         "phone": patient.get("phone", ""),
         "email": patient.get("email", ""),
         "reason_for_visit": reason,
-        "symptoms": str(data.get("symptoms", "")).strip(),
-        "allergies": str(data.get("allergies", "")).strip(),
-        "medications": str(data.get("medications", "")).strip(),
+
+        "symptoms": str(
+            data.get("symptoms", "")
+        ).strip(),
+
+        "allergies": str(
+            data.get("allergies", "")
+        ).strip(),
+
+        "medications": str(
+            data.get("medications", "")
+        ).strip(),
+
         "intake_status": "Pending",
         "intake_date": now_str,
-        "updated_at": now_str,
+        "updated_at": now_str
     }
+
     _next_intake_id[0] += 1
+
     _intakes.append(new_intake)
-    return jsonify({"success": True, "intake": new_intake}), 201
+
+    return jsonify({
+        "success": True,
+        "intake": new_intake
+    }), 201
 
 
-@patient_intake_bp.route("/api/intakes/<int:intake_id>/status", methods=["PATCH"])
+@patient_intake_bp.route(
+    "/api/intakes/<int:intake_id>/status",
+    methods=["PATCH"]
+)
+@role_required(ROLE_PATIENT, ROLE_CLINICIAN)
 def api_update_intake_status(intake_id: int):
-    """Update status of a patient intake record."""
-    data = request.get_json(silent=True) or {}
+
+    data = request.get_json(silent=True)
+
+    if not isinstance(data, dict):
+        return jsonify({"error": "JSON object required"}), 400
+
     new_status = str(data.get("status", "")).strip()
 
     if new_status not in VALID_STATUSES:
-        return jsonify({"success": False, "error": f"Invalid status. Must be one of: {', '.join(VALID_STATUSES)}"}), 400
+
+        return jsonify({
+            "success": False,
+            "error": f"Invalid status. Must be one of: {', '.join(VALID_STATUSES)}"
+        }), 400
 
     intake = find_intake_by_id(intake_id)
+
     if not intake:
-        return jsonify({"success": False, "error": f"Intake record {intake_id} not found."}), 404
+
+        return jsonify({
+            "success": False,
+            "error": f"Intake record {intake_id} not found."
+        }), 404
+
+    # SIENNA - Verify ownership before modifying records
+
+    if not can_access_current_patient(intake["patient_id"]):
+
+        return jsonify({
+            "success": False,
+            "error": "Access denied."
+        }), 403
 
     intake["intake_status"] = new_status
-    intake["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    return jsonify({"success": True, "intake": intake}), 200
+
+    intake["updated_at"] = datetime.now().strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+
+    return jsonify({
+        "success": True,
+        "intake": intake
+    }), 200
 
 
-@patient_intake_bp.route("/api/intakes/stats", methods=["GET"])
+@patient_intake_bp.route(
+    "/api/intakes/stats",
+    methods=["GET"]
+)
+@role_required(ROLE_PATIENT, ROLE_CLINICIAN)
 def api_get_stats():
-    """Return clinic-wide intake metrics."""
-    return jsonify({"success": True, "statistics": get_statistics()}), 200
+
+    return jsonify({
+        "success": True,
+        "statistics": get_statistics()
+    }), 200
 
 
 # ============================================================
-# WEB UI VIEWS & FORM HANDLING
+# WEB UI VIEWS AND FORM HANDLING
 # ============================================================
 
-@patient_intake_bp.route("/patient-intake-form", methods=["GET", "POST"])
+@patient_intake_bp.route(
+    "/patient-intake-form",
+    methods=["GET", "POST"]
+)
+@role_required(ROLE_PATIENT)
 def intake_form_page():
-    """Render and process the comprehensive Patient Intake web form."""
+
     if request.method == "GET":
+
         return render_template("patient_intake.html")
 
-    first_name = request.form.get("first_name", "").strip()
-    last_name = request.form.get("last_name", "").strip()
-    dob_str = request.form.get("date_of_birth", "").strip()
+    first_name = request.form.get(
+        "first_name", ""
+    ).strip()
+
+    last_name = request.form.get(
+        "last_name", ""
+    ).strip()
+
+    dob_str = request.form.get(
+        "date_of_birth", ""
+    ).strip()
+
     sex = request.form.get("sex", "").strip()
     phone = request.form.get("phone", "").strip()
     email = request.form.get("email", "").strip()
     address = request.form.get("address", "").strip()
-    emergency_contact = request.form.get("emergency_contact", "").strip()
 
-    reason = request.form.get("reason_for_visit", "").strip()
-    symptoms = request.form.get("symptoms", "").strip()
-    allergies = request.form.get("allergies", "").strip()
-    medications = request.form.get("medications", "").strip()
+    emergency_contact = request.form.get(
+        "emergency_contact", ""
+    ).strip()
 
-    if not all([first_name, last_name, dob_str, reason]):
-        flash("Please complete all required fields (marked with *).", "error")
+    reason = request.form.get(
+        "reason_for_visit", ""
+    ).strip()
+
+    symptoms = request.form.get(
+        "symptoms", ""
+    ).strip()
+
+    allergies = request.form.get(
+        "allergies", ""
+    ).strip()
+
+    medications = request.form.get(
+        "medications", ""
+    ).strip()
+
+    if not all([
+        first_name,
+        last_name,
+        dob_str,
+        reason
+    ]):
+
+        flash(
+            "Please complete all required fields (marked with *).",
+            "error"
+        )
+
         return render_template("patient_intake.html"), 400
 
     try:
-        parsed_dob = datetime.strptime(dob_str, "%Y-%m-%d").date()
+
+        parsed_dob = datetime.strptime(
+            dob_str, "%Y-%m-%d"
+        ).date()
+
         if parsed_dob > date.today():
-            flash("Date of birth cannot be in the future.", "error")
+
+            flash(
+                "Date of birth cannot be in the future.",
+                "error"
+            )
+
             return render_template("patient_intake.html"), 400
+
     except ValueError:
-        flash("Please enter a valid date of birth (YYYY-MM-DD).", "error")
+
+        flash(
+            "Please enter a valid date of birth (YYYY-MM-DD).",
+            "error"
+        )
+
         return render_template("patient_intake.html"), 400
 
-    # Create patient
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    new_patient = {
-        "patient_id": _next_patient_id[0],
+    # SIENNA - Use the authenticated patient's existing profile
+
+    now_str = datetime.now().strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+
+    new_patient = find_patient_by_id(
+        session["user_id"]
+    )
+
+    if not new_patient:
+
+        return jsonify({
+            "success": False,
+            "error": "Patient profile not found."
+        }), 404
+
+    new_patient.update({
         "first_name": first_name,
         "last_name": last_name,
         "date_of_birth": dob_str,
@@ -323,13 +594,11 @@ def intake_form_page():
         "phone": phone,
         "email": email,
         "address": address,
-        "emergency_contact_name": emergency_contact,
-        "created_at": now_str,
-    }
-    _next_patient_id[0] += 1
-    _patients.append(new_patient)
+        "emergency_contact_name": emergency_contact
+    })
 
-    # Create intake
+    # Create intake for authenticated patient
+
     new_intake = {
         "intake_id": _next_intake_id[0],
         "patient_id": new_patient["patient_id"],
@@ -345,29 +614,68 @@ def intake_form_page():
         "medications": medications,
         "intake_status": "Pending",
         "intake_date": now_str,
-        "updated_at": now_str,
+        "updated_at": now_str
     }
+
     _next_intake_id[0] += 1
+
     _intakes.append(new_intake)
 
-    flash(f"Patient intake for {first_name} {last_name} submitted successfully!", "success")
+    flash(
+        f"Patient intake for {first_name} {last_name} submitted successfully!",
+        "success"
+    )
+
     return redirect(url_for("patient_dashboard"))
 
 
-@patient_intake_bp.route("/patient-intake/<int:intake_id>/status", methods=["POST"])
+@patient_intake_bp.route(
+    "/patient-intake/<int:intake_id>/status",
+    methods=["POST"]
+)
+@role_required(ROLE_PATIENT)
 def update_intake_status_form(intake_id: int):
-    """Update intake record status from the dashboard table."""
-    new_status = request.form.get("intake_status", "").strip()
+
+    new_status = request.form.get(
+        "intake_status", ""
+    ).strip()
+
     if new_status not in VALID_STATUSES:
+
         flash("Invalid status selected.", "error")
+
         return redirect(url_for("patient_dashboard"))
 
     intake = find_intake_by_id(intake_id)
+
     if not intake:
-        flash(f"Intake record #{intake_id} not found.", "error")
+
+        flash(
+            f"Intake record #{intake_id} not found.",
+            "error"
+        )
+
         return redirect(url_for("patient_dashboard"))
 
+    # SIENNA - Verify ownership
+
+    if not can_access_current_patient(intake["patient_id"]):
+
+        return jsonify({
+            "error": "Access denied."
+        }), 403
+
     intake["intake_status"] = new_status
-    intake["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    flash(f"Status for intake #{intake_id} ({intake['patient_name']}) updated to {new_status}.", "success")
+
+    intake["updated_at"] = datetime.now().strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+
+    flash(
+        f"Status for intake #{intake_id} ({intake['patient_name']}) updated to {new_status}.",
+        "success"
+    )
+
     return redirect(url_for("patient_dashboard"))
+
+

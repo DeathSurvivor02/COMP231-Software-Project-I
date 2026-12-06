@@ -18,6 +18,13 @@
 #       features, clinic FAQs, open slots, and scheduled bookings,
 #       while explicitly handling unsupported requests.
 # ============================================================
+from auth import (
+    role_required,
+    can_access_current_patient,
+    ROLE_PATIENT,
+    ROLE_CLINICIAN,
+    ROLE_FRONTDESK
+)
 
 from datetime import datetime, timedelta
 import re
@@ -34,7 +41,7 @@ _sessions = {}
 _intake_records = []
 _next_intake_id = [1]
 
-STAFF_ROLES = {"admin", "clinician", "frontdesk", "front_desk", "receptionist", "staff"}
+STAFF_ROLES = {ROLE_FRONTDESK}
 
 INTAKE_STEPS = [
     "patient_name",
@@ -419,44 +426,75 @@ def _insert_appointment(patient_name, clinician, dt, reason, patient_id=None):
 
 
 def _assign_appointment_owner(appt_id, patient_id):
-    """Associate an existing appointment with a verified patient_id in MySQL."""
-    if not hasattr(appointments_store, "get_db_connection"):
-        return False, _db_unavailable_msg(), 503
 
     conn = None
     cursor = None
+
     try:
+
         conn = appointments_store.get_db_connection()
+
         cursor = conn.cursor(dictionary=True)
-        cursor.execute("SELECT id FROM appointments WHERE id = %s", (appt_id,))
-        if not cursor.fetchone():
-            return False, f"Appointment #{appt_id} not found.", 404
 
         cursor.execute(
-            "INSERT INTO appointment_owners (appointment_id, patient_id) "
-            "VALUES (%s, %s) ON DUPLICATE KEY UPDATE patient_id = VALUES(patient_id)",
-            (appt_id, int(patient_id)),
+            "SELECT id FROM appointments WHERE id = %s FOR UPDATE",
+            (appt_id,)
         )
+
+        if not cursor.fetchone():
+
+            return False, "Appointment not found.", 404
+
+        cursor.execute(
+            """
+            SELECT patient_id
+            FROM appointment_owners
+            WHERE appointment_id = %s
+            """,
+            (appt_id,)
+        )
+
+        existing_owner = cursor.fetchone()
+
+        if existing_owner:
+
+            if int(existing_owner["patient_id"]) == int(patient_id):
+
+                return True, "", 200
+
+            return False, "Appointment already belongs to another patient.", 409
+
+        cursor.execute(
+            """
+            INSERT INTO appointment_owners
+            (appointment_id, patient_id)
+            VALUES (%s, %s)
+            """,
+            (appt_id, int(patient_id))
+        )
+
         conn.commit()
+
         return True, "", 200
+
     except Exception as exc:
+
         if conn is not None:
+
             try:
                 conn.rollback()
             except Exception:
                 pass
+
         return False, _schema_or_db_error_msg(exc), 503
+
     finally:
+
         if cursor is not None:
-            try:
-                cursor.close()
-            except Exception:
-                pass
+            cursor.close()
+
         if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+            conn.close()
 
 
 def _update_appointment_datetime(appt_id, new_dt):
@@ -711,18 +749,16 @@ def _new_session_state():
 
 
 def _get_session_id(data=None):
-    if data and data.get("session_id"):
-        return str(data["session_id"])
-    arg_sid = request.args.get("session_id")
-    if arg_sid:
-        return str(arg_sid)
-    try:
-        if "bot_session_id" not in session:
-            session["bot_session_id"] = str(uuid4())
-        return session["bot_session_id"]
-    except RuntimeError:
-        return "default"
+    """Prevent access to other users' chatbot sessions."""
 
+    if "bot_session_id" not in session:
+
+        session["bot_session_id"] = str(uuid4())
+
+    return (
+        f"{session['user_id']}:"
+        f"{session['bot_session_id']}"
+    )
 
 def _get_state(session_id):
     if session_id not in _sessions:
@@ -871,23 +907,42 @@ def _build_intake_summary(state):
         "record_id": state.get("intake_record_id"),
     }
 
-
 def _save_intake_record(state):
+
     summary = _build_intake_summary(state)
+
     record = {
         "id": _next_intake_id[0],
-        "patient_name": summary["patient_name"],
+
+        "patient_id": session["user_id"],
+
+        "patient_name": (
+            _get_auth_context()["patient_name"]
+        ),
+
         "chief_complaint": summary["chief_complaint"],
+
         "duration_severity": summary["duration_severity"],
+
         "associated_symptoms": summary["associated_symptoms"],
+
         "medical_history": summary["medical_history"],
+
         "status": "Ready for Clinician Review",
-        "created_at": datetime.now().isoformat(timespec="minutes"),
+
+        "created_at": datetime.now().isoformat(
+            timespec="minutes"
+        )
     }
+
     _next_intake_id[0] += 1
+
     _intake_records.append(record)
+
     state["intake_submitted"] = True
+
     state["intake_record_id"] = record["id"]
+
     return record
 
 
@@ -2007,6 +2062,7 @@ def _state_payload(sid, state, auth=None, extra=None):
 # ============================================================
 
 @intake_bot_bp.route("/api/bot/state", methods=["GET"])
+@role_required(ROLE_PATIENT)
 def get_bot_state():
     sid = _get_session_id()
     state = _get_state(sid)
@@ -2014,6 +2070,7 @@ def get_bot_state():
 
 
 @intake_bot_bp.route("/api/bot/mode", methods=["POST"])
+@role_required(ROLE_PATIENT)
 def switch_bot_mode():
     data = request.get_json(silent=True) or {}
     sid = _get_session_id(data)
@@ -2046,6 +2103,7 @@ def switch_bot_mode():
 
 
 @intake_bot_bp.route("/api/bot/message", methods=["POST"])
+@role_required(ROLE_PATIENT)
 def post_bot_message():
     data = request.get_json(silent=True) or {}
     sid = _get_session_id(data)
@@ -2125,6 +2183,7 @@ def post_bot_message():
 
 
 @intake_bot_bp.route("/api/bot/reset", methods=["POST"])
+@role_required(ROLE_PATIENT)
 def reset_bot():
     data = request.get_json(silent=True) or {}
     sid = _get_session_id(data)
@@ -2150,6 +2209,7 @@ def reset_bot():
 
 
 @intake_bot_bp.route("/api/bot/book", methods=["POST"])
+@role_required(ROLE_PATIENT)
 def quick_book_appointment():
     data = request.get_json(silent=True) or {}
     sid = _get_session_id(data)
@@ -2199,37 +2259,77 @@ def quick_book_appointment():
     }), 201
 
 
-@intake_bot_bp.route("/api/bot/appointments/<int:appt_id>/assign-owner", methods=["POST"])
+@intake_bot_bp.route(
+    "/api/bot/appointments/<int:appt_id>/assign-owner",
+    methods=["POST"]
+)
+@role_required(ROLE_FRONTDESK)
 def assign_appointment_owner_route(appt_id):
-    """Allow authorized clinic staff to link an external appointment to a patient_id."""
+
     auth = _get_auth_context()
+
     if not auth["is_staff"]:
+
         return jsonify({
-            "error": "Access denied: Only authorized clinic staff can assign appointment ownership.",
-            "access_denied": True,
+            "error": "Access denied. Only authorized staff can assign ownership.",
+            "access_denied": True
         }), 403
 
-    data = request.get_json(silent=True) or {}
-    raw_pid = data.get("patient_id")
-    try:
-        patient_id = int(raw_pid)
-        if patient_id <= 0:
-            raise ValueError
-    except (TypeError, ValueError):
-        return jsonify({"error": "patient_id must be a positive integer."}), 400
+    data = request.get_json(silent=True)
 
-    ok, err, status_code = _assign_appointment_owner(appt_id, patient_id)
+    if not isinstance(data, dict):
+        return jsonify({"error": "JSON object required"}), 400
+
+    raw_pid = data.get("patient_id")
+
+    try:
+
+        patient_id = int(raw_pid)
+
+        if patient_id <= 0:
+
+            raise ValueError
+
+    except (TypeError, ValueError):
+
+        return jsonify({
+            "error": "patient_id must be a positive integer."
+        }), 400
+
+    if patient_intake_store.find_patient_by_id(patient_id) is None:
+
+        return jsonify({
+            "error": "Patient profile not found."
+        }), 404
+
+    ok, err, status_code = _assign_appointment_owner(
+        appt_id,
+        patient_id
+    )
+
     if not ok:
-        return jsonify({"error": err}), status_code
+
+        return jsonify({
+            "error": err
+        }), status_code
 
     return jsonify({
         "success": True,
         "appointment_id": appt_id,
-        "patient_id": patient_id,
+        "patient_id": patient_id
     }), 200
 
 
 @intake_bot_bp.route("/api/bot/intakes", methods=["GET"])
+@role_required(ROLE_PATIENT, ROLE_CLINICIAN)
 def list_intake_records():
-    """Return finalized synthetic intake summaries for clinician/Joel review."""
-    return jsonify(_intake_records)
+
+    records = [
+        record for record in _intake_records
+
+        if can_access_current_patient(
+            record.get("patient_id")
+        )
+    ]
+
+    return jsonify(records)
