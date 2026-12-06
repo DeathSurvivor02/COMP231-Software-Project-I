@@ -158,6 +158,7 @@ def logout():
 # ============================================================
 
 @app.route("/clinician-dashboard")
+@role_required(ROLE_CLINICIAN)
 def clinician_dashboard():
     return render_template("clinician_dashboard.html")
 
