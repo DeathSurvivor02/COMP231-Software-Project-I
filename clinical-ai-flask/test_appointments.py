@@ -10,8 +10,14 @@ class TestAppointmentRescheduling(unittest.TestCase):
     def setUp(self):
         # Create a Flask test application.
         self.app = Flask(__name__)
+        self.app.config["SECRET_KEY"] = "local-test-secret"
         self.app.register_blueprint(appointments_bp)
         self.client = self.app.test_client()
+
+        # Simulate a logged-in Front Desk employee.
+        with self.client.session_transaction() as sess:
+            sess["user_id"] = 4
+            sess["role"] = "frontdesk"
 
         # Simulate an existing appointment (#7).
         self.existing_appointment = {
