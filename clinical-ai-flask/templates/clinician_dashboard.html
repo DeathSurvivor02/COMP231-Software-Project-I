@@ -42,7 +42,23 @@
     .checkbox-row { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
     .checkbox-row input { width: auto; }
     .status-msg { margin-top: 10px; font-size: 0.85rem; color: var(--teal); font-weight: 500; }
-    @media (max-width: 850px) { .soap-grid { grid-template-columns: 1fr; } }
+    .saved-notes-card { margin-top: 22px; }
+    .saved-notes-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; }
+    .saved-notes-list { display: grid; gap: 10px; }
+    .saved-note-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding: 12px 14px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--background);
+    }
+    .saved-note-item.active { border-color: var(--teal); background: #f0fdfa; }
+    .saved-note-info { font-size: 0.88rem; color: var(--navy); }
+    .saved-note-sub { font-size: 0.78rem; color: var(--muted); margin-top: 3px; }
+    @media (max-width: 850px) { .soap-grid { grid-template-columns: 1fr; } .saved-note-item { flex-direction: column; align-items: flex-start; } }
   </style>
 </head>
 <body>
@@ -122,10 +138,22 @@
         <div id="rightStatus" class="status-msg"></div>
       </section>
     </div>
+
+    <section class="card saved-notes-card">
+      <div class="saved-notes-header">
+        <h2 style="margin-bottom:0;">3. Saved SOAP Notes &amp; Drafts</h2>
+        <button class="btn-secondary" type="button" onclick="loadSavedNotes()">Refresh List</button>
+      </div>
+      <div id="savedNotesList" class="saved-notes-list">
+        <div style="font-size:0.86rem; color:var(--muted);">Loading saved SOAP notes...</div>
+      </div>
+    </section>
   </main>
 
   <script>
     let currentNoteId = null;
+    let cachedNotes = [];
+    const LAST_NOTE_KEY = "clinicalai_last_soap_note_id";
 
     function loadSampleTranscript() {
       document.getElementById("patientName").value = "Jordan Taylor (Synthetic)";
@@ -140,6 +168,20 @@
 
     function renderNote(note) {
       currentNoteId = note.note_id;
+      try {
+        sessionStorage.setItem(LAST_NOTE_KEY, note.note_id);
+      } catch (e) {}
+
+      if (note.patient_name) {
+        document.getElementById("patientName").value = note.patient_name;
+      }
+      if (note.encounter_type) {
+        document.getElementById("encounterType").value = note.encounter_type;
+      }
+      if (note.transcript) {
+        document.getElementById("transcriptInput").value = note.transcript;
+      }
+
       document.getElementById("soapSubjective").value = note.soap.subjective;
       document.getElementById("soapObjective").value = note.soap.objective;
       document.getElementById("soapAssessment").value = note.soap.assessment;
@@ -159,6 +201,88 @@
       });
       document.getElementById("saveDraftBtn").disabled = isFinal;
       document.getElementById("finalizeBtn").disabled = isFinal;
+      document.getElementById("approvalCheckbox").checked = isFinal;
+      document.getElementById("approvalCheckbox").disabled = isFinal;
+      if (isFinal && note.approved_by) {
+        document.getElementById("clinicianName").value = note.approved_by;
+      }
+      renderSavedNotesList();
+    }
+
+    function renderSavedNotesList() {
+      const container = document.getElementById("savedNotesList");
+      if (!cachedNotes.length) {
+        container.innerHTML = '<div style="font-size:0.86rem; color:var(--muted);">No saved SOAP notes yet. Generate a draft above to begin.</div>';
+        return;
+      }
+      container.innerHTML = "";
+      cachedNotes.forEach(note => {
+        const row = document.createElement("div");
+        row.className = "saved-note-item" + (note.note_id === currentNoteId ? " active" : "");
+
+        const info = document.createElement("div");
+        info.className = "saved-note-info";
+
+        const titleLine = document.createElement("div");
+        const idStrong = document.createElement("strong");
+        idStrong.textContent = note.note_id;
+        titleLine.appendChild(idStrong);
+        titleLine.appendChild(document.createTextNode(` — ${note.patient_name} (${note.encounter_type}) `));
+
+        const badge = document.createElement("span");
+        badge.className = "badge " + (note.status === "FINALIZED" ? "badge-final" : "badge-draft");
+        badge.textContent = note.status;
+        titleLine.appendChild(badge);
+
+        const subLine = document.createElement("div");
+        subLine.className = "saved-note-sub";
+        subLine.textContent = `Updated: ${note.updated_at}` + (note.approved_by ? ` | Approved by: ${note.approved_by}` : "");
+
+        info.appendChild(titleLine);
+        info.appendChild(subLine);
+
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn-secondary";
+        btn.textContent = note.status === "FINALIZED" ? "View Finalized" : "Reopen Draft";
+        btn.onclick = () => reopenNote(note.note_id);
+
+        row.appendChild(info);
+        row.appendChild(btn);
+        container.appendChild(row);
+      });
+    }
+
+    async function loadSavedNotes(autoOpen = false) {
+      const res = await fetch("/api/soap/list");
+      const data = await res.json();
+      if (!res.ok) {
+        document.getElementById("savedNotesList").innerHTML =
+          `<div style="font-size:0.86rem; color:#b91c1c;">Unable to load saved notes: ${data.error || "Unauthorized"}</div>`;
+        return;
+      }
+      cachedNotes = data.notes || [];
+      if (autoOpen && cachedNotes.length > 0 && !currentNoteId) {
+        let preferredId = null;
+        try {
+          preferredId = sessionStorage.getItem(LAST_NOTE_KEY);
+        } catch (e) {}
+        const match = cachedNotes.find(n => n.note_id === preferredId) || cachedNotes[0];
+        renderNote(match);
+        return;
+      }
+      renderSavedNotesList();
+    }
+
+    async function reopenNote(noteId) {
+      const res = await fetch(`/api/soap/${encodeURIComponent(noteId)}`);
+      const data = await res.json();
+      if (!res.ok) {
+        document.getElementById("rightStatus").textContent = "Error: " + (data.error || "Failed to load note.");
+        return;
+      }
+      renderNote(data.note);
+      document.getElementById("rightStatus").textContent = `Reopened ${data.note.note_id}.`;
     }
 
     async function generateDraft() {
@@ -175,8 +299,9 @@
         document.getElementById("leftStatus").textContent = "Error: " + data.error;
         return;
       }
+      await loadSavedNotes(false);
       renderNote(data.note);
-      document.getElementById("leftStatus").textContent = "Draft SOAP note generated.";
+      document.getElementById("leftStatus").textContent = "Draft SOAP note generated and saved.";
       document.getElementById("rightStatus").textContent = "";
     }
 
@@ -198,6 +323,7 @@
         document.getElementById("rightStatus").textContent = "Error: " + data.error;
         return;
       }
+      await loadSavedNotes(false);
       renderNote(data.note);
       document.getElementById("rightStatus").textContent = "Draft edits saved.";
     }
@@ -216,9 +342,14 @@
         document.getElementById("rightStatus").textContent = "Approval required: " + data.error;
         return;
       }
+      await loadSavedNotes(false);
       renderNote(data.note);
       document.getElementById("rightStatus").textContent = "Note approved and finalized.";
     }
+
+    document.addEventListener("DOMContentLoaded", () => {
+      loadSavedNotes(true);
+    });
   </script>
 </body>
 </html>
