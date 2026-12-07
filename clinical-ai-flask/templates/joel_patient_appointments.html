@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>My Appointments | Clinical AI</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/joel_patient_dashboard.css', v='3') }}">
+</head>
+
+<body>
+    <main class="dashboard-page patient-page">
+        <section class="page-header">
+
+            <div>
+
+                <span class="eyebrow">APPOINTMENT MANAGEMENT</span>
+
+                <h1>My Appointments</h1>
+
+                <p>Book and manage your upcoming appointments.</p>
+
+            </div>
+
+            <a href="{{ url_for('patient_dashboard') }}" class="button button-outline">
+
+                Back to Dashboard
+
+            </a>
+
+        </section>
+
+
+        <!-- BOOK APPOINTMENT -->
+
+        <section class="panel form-panel">
+
+            <div class="panel-heading">
+
+                <div>
+
+                    <h2>Book an Appointment</h2>
+
+                    <p>Select your preferred appointment date and time.</p>
+
+                </div>
+
+            </div>
+
+            <form id="joel-appointment-form" class="appointment-form">
+
+                <div class="form-grid">
+
+                    <div class="form-group">
+                        <label for="appointment_clinician">
+                            Clinician <span class="required">*</span>
+                        </label>
+
+                        <select id="appointment_clinician" name="clinician" required>
+                            <option value="">Select a clinician</option>
+                            <option value="Dr. Chen">Dr. Chen — General Physician</option>
+                            <option value="Dr. Patel">Dr. Patel — Cardiology</option>
+                            <option value="Dr. Rivera">Dr. Rivera — Neurology</option>
+                        </select>
+                    </div>
+
+                    <div class="form-group">
+
+                        <label for="appointment_date">
+
+                            Appointment Date <span class="required">*</span>
+
+                        </label>
+
+                        <input type="date" id="appointment_date" name="appointment_date" required>
+
+                        <small class="field-error"></small>
+
+                    </div>
+
+                    <div class="form-group">
+
+                        <label for="appointment_time">
+
+                            Appointment Time <span class="required">*</span>
+
+                        </label>
+
+                        <input type="time" id="appointment_time" name="appointment_time" required>
+
+                        <small class="field-error"></small>
+
+                    </div>
+
+                    <div class="form-group full-width">
+
+                        <label for="reason_for_visit">
+
+                            Reason for Visit <span class="required">*</span>
+
+                        </label>
+
+                        <textarea id="reason_for_visit" name="reason_for_visit" rows="3" maxlength="255"
+                            placeholder="Enter the reason for your appointment" required></textarea>
+
+                        <small class="field-error"></small>
+
+                    </div>
+
+                </div>
+
+                <div class="form-actions">
+
+                    <button type="submit" class="button button-primary">
+
+                        Book Appointment
+
+                    </button>
+
+                </div>
+
+            </form>
+
+        </section>
+
+
+        <!-- APPOINTMENT HISTORY -->
+
+        <section class="panel">
+
+            <div class="panel-heading">
+
+                <div>
+
+                    <h2>Appointment History</h2>
+
+                    <p>View and manage your scheduled appointments.</p>
+
+                </div>
+
+                <span class="record-count">
+
+                    {{ appointments|length }} appointment(s)
+
+                </span>
+
+            </div>
+
+            <div class="table-wrapper">
+
+                <table class="data-table">
+
+                    <thead>
+
+                        <tr>
+
+                            <th>Appointment ID</th>
+
+                            <th>Date</th>
+
+                            <th>Time</th>
+
+                            <th>Reason for Visit</th>
+
+                            <th>Status</th>
+
+                            <th>Actions</th>
+
+                        </tr>
+
+                    </thead>
+
+                    <tbody>
+
+                        {% for appointment in appointments %}
+
+                        <tr>
+
+                            <td>
+
+                                AP-{{ appointment.id }}
+
+                            </td>
+
+                            <td>
+
+                                {{ appointment.datetime[:10] }}
+
+                            </td>
+
+                            <td>
+
+                                {{ appointment.datetime[11:16] }}
+
+                            </td>
+
+                            <td>
+
+                                {{ appointment.reason }}
+
+                            </td>
+
+                            <td>
+
+                                <span class="status-badge status-{{ appointment.status|lower }}">
+
+                                    {{ appointment.status }}
+
+                                </span>
+
+                            </td>
+
+                            <td>
+
+                                {% if appointment.status|lower in ['scheduled', 'rescheduled'] %}
+
+                                <div class="appointment-actions">
+
+                                    <button type="button" class="button button-outline button-small joel-reschedule-btn"
+                                        data-appointment-id="{{ appointment.id }}">
+                                        Reschedule
+                                    </button>
+
+                                    <button type="button" class="button button-danger button-small joel-cancel-btn"
+                                        data-appointment-id="{{ appointment.id }}">
+                                        Cancel
+                                    </button>
+
+                                </div>
+
+                                {% else %}
+
+                                <span class="muted">No actions available</span>
+
+                                {% endif %}
+
+                            </td>
+
+                        </tr>
+
+                        {% else %}
+
+                        <tr>
+
+                            <td colspan="6">
+
+                                <div class="empty-state">
+
+                                    <h3>No appointments found</h3>
+
+                                    <p>Book your first appointment above.</p>
+
+                                </div>
+
+                            </td>
+
+                        </tr>
+
+                        {% endfor %}
+
+                    </tbody>
+
+                </table>
+
+            </div>
+
+        </section>
+
+    </main>
+    <script src="{{ url_for('static', filename='js/joel_appointments.js') }}"></script>
+</body>
+
+</html>
