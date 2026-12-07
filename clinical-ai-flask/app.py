@@ -23,12 +23,14 @@ from flask import (
     render_template,
     request,
     redirect,
-    url_for
+    url_for,
+    session
 )
 
 from appointments import appointments_bp
 from clinical_docs import clinical_docs_bp
 from intake_bot import intake_bot_bp
+from intake_bot import _fetch_appointments
 
 from patient_intake import (
     patient_intake_bp,
@@ -206,6 +208,33 @@ def patient_dashboard():
         intakes=filter_patient_records(_intakes)
     )
 
+# ============================================================
+# JOEL - PATIENT APPOINTMENT MANAGEMENT
+# SIENNA - Patient-specific record isolation
+# ============================================================
+
+@app.route("/patient-appointments", methods=["GET"])
+@role_required(ROLE_PATIENT)
+def patient_appointments():
+
+    appointments, backend = _fetch_appointments()
+
+    if appointments is None:
+        return "Appointment database is currently unavailable.", 503
+
+    current_patient_id = session.get("user_id")
+
+    my_appointments = [
+        appointment
+        for appointment in appointments
+        if appointment.get("patient_id") is not None
+        and str(appointment["patient_id"]) == str(current_patient_id)
+    ]
+
+    return render_template(
+        "joel_patient_appointments.html",
+        appointments=my_appointments
+    )
 
 # ============================================================
 # FRONT DESK PORTAL - NICK

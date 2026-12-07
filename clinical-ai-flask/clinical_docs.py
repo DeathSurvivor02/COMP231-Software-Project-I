@@ -1,19 +1,17 @@
-
 """
 Clinical Documentation Blueprint (Ean's Role)
+Handles transcript entry, SOAP draft generation, editing, persistence and
+mandatory clinician approval before finalization.
 
-Handles transcript entry, synthetic SOAP note generation,
-editing and mandatory clinician approval.
+Iteration 2 security (Sienna): clinician-only endpoints, note ownership,
+finalized-note protection and authenticated approval tracking.
 
-Iteration 2 Security (Sienna):
-- Clinician-only endpoints
-- SOAP note ownership
-- Finalized note protection
-- Authenticated approval tracking
 """
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import uuid
 
@@ -23,23 +21,58 @@ from flask import Blueprint, jsonify, request, session
 
 from auth import role_required, ROLE_CLINICIAN
 
-
 clinical_docs_bp = Blueprint("clinical_docs", __name__)
+
+SOAP_STORAGE_PATH = os.environ.get(
+    "SOAP_STORE_PATH",
+    os.path.join(os.path.dirname(__file__), "data", "soap_notes.json"),
+)
 
 _SOAP_NOTES: List[Dict[str, Any]] = []
 
 
-def _extract_section_lines(
-    transcript: str,
-    keywords: List[str]
-) -> str:
+def _load_notes() -> List[Dict[str, Any]]:
+    """Load stored SOAP notes, without replacing them if the file is unreadable."""
+    if not os.path.exists(SOAP_STORAGE_PATH):
+        _SOAP_NOTES.clear()
+        return _SOAP_NOTES
+    with open(SOAP_STORAGE_PATH, "r", encoding="utf-8") as f:
+        loaded = json.load(f)
+    if not isinstance(loaded, list):
+        raise ValueError("SOAP storage must contain a list of notes")
+    _SOAP_NOTES[:] = loaded
+    return _SOAP_NOTES
 
-    lines = [
-        ln.strip()
-        for ln in transcript.splitlines()
-        if ln.strip()
-    ]
 
+def _save_notes() -> None:
+    """Persist SOAP notes to a local JSON file via an atomic replacement."""
+    parent_dir = os.path.dirname(SOAP_STORAGE_PATH)
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+    tmp_path = f"{SOAP_STORAGE_PATH}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(_SOAP_NOTES, f, indent=2)
+    os.replace(tmp_path, SOAP_STORAGE_PATH)
+
+
+def reload_soap_notes() -> List[Dict[str, Any]]:
+    """Reload SOAP notes from persistent storage."""
+    return _load_notes()
+
+
+def get_soap_note(note_id: str) -> Dict[str, Any]:
+    clean_id = (note_id or "").strip()
+    for note in _SOAP_NOTES:
+        if note["note_id"] == clean_id:
+            return note
+    raise KeyError(f"SOAP note '{note_id}' not found.")
+
+
+_load_notes()
+
+
+def _extract_section_lines(transcript: str, keywords: List[str]) -> str:
+    lines = [ln.strip() for ln in transcript.splitlines() if ln.strip()]
     matched = [
         ln for ln in lines
         if any(
@@ -106,8 +139,7 @@ def generate_draft_soap(
         ]
     ) or "Plan not documented; clinician review required."
 
-    now = datetime.now(timezone.utc).isoformat()
-
+    now_iso = datetime.now(timezone.utc).isoformat()
     note = {
         "note_id": f"SOAP-{uuid.uuid4().hex[:8].upper()}",
 
@@ -131,54 +163,29 @@ def generate_draft_soap(
         "status": "DRAFT",
         "approved_by": None,
         "approved_at": None,
-        "created_at": now,
-        "updated_at": now
+        "created_at": now_iso,
+        "updated_at": now_iso,
     }
 
     _SOAP_NOTES.append(note)
-
+    _save_notes()
     return note
 
 
-# ============================================================
-# EAN - UPDATE SOAP DRAFT
-# ============================================================
-
-def update_draft_soap(
-    note_id: str,
-    updates: Dict[str, str]
-) -> Dict[str, Any]:
+def update_draft_soap(note_id: str, updates: Dict[str, str]) -> Dict[str, Any]:
+    clean_id = (note_id or "").strip()
+    if not clean_id:
+        raise KeyError("SOAP note ID is required.")
 
     for note in _SOAP_NOTES:
-
-        if note["note_id"] == note_id:
-
+        if note["note_id"] == clean_id:
             if note["status"] == "FINALIZED":
-
-                raise PermissionError(
-                    "Finalized SOAP notes are locked and cannot be edited."
-                )
-
-            for section in (
-                "subjective",
-                "objective",
-                "assessment",
-                "plan"
-            ):
-
-                if (
-                    section in updates
-                    and updates[section] is not None
-                ):
-
-                    note["soap"][section] = str(
-                        updates[section]
-                    ).strip()
-
-            note["updated_at"] = (
-                datetime.now(timezone.utc).isoformat()
-            )
-
+                raise PermissionError("Finalized SOAP notes are locked and cannot be edited.")
+            for section in ("subjective", "objective", "assessment", "plan"):
+                if section in updates and updates[section] is not None:
+                    note["soap"][section] = str(updates[section]).strip()
+            note["updated_at"] = datetime.now(timezone.utc).isoformat()
+            _save_notes()
             return note
 
     raise KeyError(f"SOAP note '{note_id}' not found.")
@@ -208,10 +215,9 @@ def approve_and_finalize_soap(
             "Clinician name/signature is required to finalize."
         )
 
+    clean_id = (note_id or "").strip()
     for note in _SOAP_NOTES:
-
-        if note["note_id"] == note_id:
-
+        if note["note_id"] == clean_id:
             if note["status"] == "FINALIZED":
                 return note
 
@@ -223,7 +229,7 @@ def approve_and_finalize_soap(
             )
 
             note["updated_at"] = note["approved_at"]
-
+            _save_notes()
             return note
 
     raise KeyError(f"SOAP note '{note_id}' not found.")
@@ -251,13 +257,21 @@ def owns_soap_note(note_id):
 @clinical_docs_bp.route("/api/soap/list", methods=["GET"])
 @role_required(ROLE_CLINICIAN)
 def api_list_soap():
-
     notes = [
         note for note in _SOAP_NOTES
         if note.get("clinician_id") == session["user_id"]
     ]
+    notes_desc = sorted(notes, key=lambda n: n.get("updated_at", ""), reverse=True)
+    return jsonify({"notes": notes_desc}), 200
 
-    return jsonify({"notes": notes}), 200
+
+@clinical_docs_bp.route("/api/soap/<note_id>", methods=["GET"])
+@role_required(ROLE_CLINICIAN)
+def api_get_soap(note_id: str):
+    # Do not reveal existence/content of notes belonging to other clinicians.
+    if not owns_soap_note(note_id):
+        return jsonify({"error": "SOAP note not found or access denied."}), 404
+    return jsonify({"note": get_soap_note(note_id)}), 200
 
 
 @clinical_docs_bp.route("/api/soap/generate", methods=["POST"])
@@ -303,6 +317,7 @@ def api_generate_soap():
 
         # SIENNA - Associate note with authenticated clinician
         note["clinician_id"] = session["user_id"]
+        _save_notes()
 
         return jsonify({"note": note}), 201
 
@@ -391,10 +406,8 @@ def api_finalize_soap():
         )
 
         # SIENNA - Record authenticated approving account
-        note.setdefault(
-            "approved_by_user_id",
-            session["user_id"]
-        )
+        note["approved_by_user_id"] = session["user_id"]
+        _save_notes()
 
         return jsonify({"note": note}), 200
 

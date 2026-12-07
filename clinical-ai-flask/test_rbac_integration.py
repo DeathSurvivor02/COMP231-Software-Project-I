@@ -53,6 +53,71 @@ class TestRBACIntegration(unittest.TestCase):
                 [3] if role == ROLE_CLINICIAN else []
             )
 
+    def test_joel_appointments_page_restricted_to_patients(self):
+        # JOEL - Patient appointment management
+        # SIENNA - RBAC
+        # HARIS - Integration verification
+
+        for role, user_id in [
+            ("admin", 1),
+            ("clinician", 2),
+            ("frontdesk", 4),
+        ]:
+            with self.subTest(role=role):
+                self.authenticate(role, user_id)
+
+                response = self.client.get("/patient-appointments")
+
+                self.assertEqual(response.status_code, 403)
+
+        # Unauthenticated users must also be rejected
+        with self.client.session_transaction() as sess:
+            sess.clear()
+
+        response = self.client.get("/patient-appointments")
+        self.assertIn(response.status_code, (302, 401))
+
+    @patch("app._fetch_appointments")
+    def test_joel_appointments_only_shows_own_records(self, mock_fetch):
+        # JOEL - Patient appointment history
+        # SIENNA - Patient record isolation
+        # HARIS - Integration verification
+
+        mock_fetch.return_value = ([
+            {
+                "id": 8,
+                "patient_id": 3,
+                "patient_name": "Elena Rostova",
+                "clinician": "Dr. Chen",
+                "datetime": "2026-12-16 10:00:00",
+                "reason": "Own appointment",
+                "status": "scheduled"
+            },
+            {
+                "id": 99,
+                "patient_id": 1,
+                "patient_name": "Sarah Jenkins",
+                "clinician": "Dr. Patel",
+                "datetime": "2026-12-17 11:00:00",
+                "reason": "Private appointment",
+                "status": "scheduled"
+            }
+        ], "mysql")
+
+        self.authenticate(ROLE_PATIENT, 3)
+
+        response = self.client.get("/patient-appointments")
+
+        self.assertEqual(response.status_code, 200)
+
+        html = response.get_data(as_text=True)
+
+        self.assertIn("AP-8", html)
+        self.assertIn("Own appointment", html)
+
+        self.assertNotIn("AP-99", html)
+        self.assertNotIn("Private appointment", html)
+        self.assertNotIn("Sarah Jenkins", html)
 
     # ========================================================
     # DASHBOARD PERMISSIONS

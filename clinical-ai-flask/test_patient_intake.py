@@ -14,6 +14,7 @@
 # ============================================================
 
 from datetime import date, timedelta
+from copy import deepcopy
 import os
 import sys
 import unittest
@@ -29,6 +30,24 @@ class TestPatientIntakeWorkflows(unittest.TestCase):
     def setUp(self):
         app.config["TESTING"] = True
         self.client = app.test_client()
+
+        with self.client.session_transaction() as sess:
+            sess["user_id"] = 1
+            sess["role"] = "patient"
+
+        # Save original shared state so other test modules are unaffected
+        original_patients = deepcopy(patient_intake._patients)
+        original_intakes = deepcopy(patient_intake._intakes)
+        original_patient_id = patient_intake._next_patient_id[0]
+        original_intake_id = patient_intake._next_intake_id[0]
+
+        def restore_shared_state():
+            patient_intake._patients[:] = original_patients
+            patient_intake._intakes[:] = original_intakes
+            patient_intake._next_patient_id[0] = original_patient_id
+            patient_intake._next_intake_id[0] = original_intake_id
+
+        self.addCleanup(restore_shared_state)
 
         # Reset patient intake in-memory state before each test
         patient_intake._patients.clear()
@@ -99,13 +118,20 @@ class TestPatientIntakeWorkflows(unittest.TestCase):
         ])
         patient_intake._next_intake_id[0] = 3
 
+    def login_as_frontdesk(self):
+        with self.client.session_transaction() as sess:
+            sess["user_id"] = 4
+            sess["role"] = "frontdesk"
+
     def test_patient_dashboard_renders_intake_table_and_metrics(self):
         res = self.client.get("/patient-dashboard")
         self.assertEqual(res.status_code, 200)
+
         html = res.get_data(as_text=True)
+
         self.assertIn("Patient Intake Records", html)
         self.assertIn("Sarah Jenkins", html)
-        self.assertIn("David Miller", html)
+        self.assertNotIn("David Miller", html)
         self.assertIn("Total Patients", html)
 
     def test_intake_form_page_renders(self):
@@ -117,13 +143,23 @@ class TestPatientIntakeWorkflows(unittest.TestCase):
 
     def test_api_get_patients(self):
         res = self.client.get("/api/patients")
+
         self.assertEqual(res.status_code, 200)
+
         data = res.get_json()
         self.assertTrue(data["success"])
-        self.assertEqual(data["count"], 2)
+        self.assertEqual(data["count"], 1)
+        self.assertEqual(data["patients"][0]["patient_id"], 1)
         self.assertEqual(data["patients"][0]["first_name"], "Sarah")
 
+        # Sienna's RBAC: patients must not see other patients.
+        self.assertNotIn(
+            2,
+            [patient["patient_id"] for patient in data["patients"]]
+        )
+
     def test_api_create_patient_success(self):
+        self.login_as_frontdesk()
         payload = {
             "first_name": "Marcus",
             "last_name": "Vance",
@@ -142,6 +178,7 @@ class TestPatientIntakeWorkflows(unittest.TestCase):
         self.assertEqual(data["patient"]["first_name"], "Marcus")
 
     def test_api_create_patient_missing_required_fields(self):
+        self.login_as_frontdesk()
         payload = {
             "first_name": "Incomplete",
         }
@@ -152,6 +189,7 @@ class TestPatientIntakeWorkflows(unittest.TestCase):
         self.assertIn("required", data["error"])
 
     def test_api_create_patient_future_dob_rejected(self):
+        self.login_as_frontdesk()
         future_date = (date.today() + timedelta(days=10)).strftime("%Y-%m-%d")
         payload = {
             "first_name": "Time",
@@ -167,16 +205,27 @@ class TestPatientIntakeWorkflows(unittest.TestCase):
     def test_api_get_intakes_and_filtering(self):
         res = self.client.get("/api/intakes")
         self.assertEqual(res.status_code, 200)
+
         data = res.get_json()
         self.assertTrue(data["success"])
-        self.assertEqual(data["count"], 2)
 
-        # Filter by status
+        # Patient 1 should only see their own intake
+        self.assertEqual(data["count"], 1)
+        self.assertEqual(data["intakes"][0]["patient_id"], 1)
+        self.assertEqual(data["intakes"][0]["patient_name"], "Sarah Jenkins")
+
+        # Patient 2's intake must not be visible
+        self.assertNotIn(
+            2,
+            [intake["patient_id"] for intake in data["intakes"]]
+        )
+
+        # Sarah's intake is Completed, so no Pending records
         res_pending = self.client.get("/api/intakes?status=Pending")
         self.assertEqual(res_pending.status_code, 200)
+
         pending_data = res_pending.get_json()
-        self.assertEqual(pending_data["count"], 1)
-        self.assertEqual(pending_data["intakes"][0]["patient_name"], "David Miller")
+        self.assertEqual(pending_data["count"], 0)
 
     def test_api_create_intake_success(self):
         payload = {
@@ -198,21 +247,22 @@ class TestPatientIntakeWorkflows(unittest.TestCase):
             "patient_id": 9999,
             "reason_for_visit": "General checkup",
         }
+
         res = self.client.post("/api/intakes", json=payload)
-        self.assertEqual(res.status_code, 404)
-        data = res.get_json()
-        self.assertFalse(data["success"])
-        self.assertIn("does not exist", data["error"])
+
+        # Sienna's RBAC prevents patients from creating
+        # intake records for another patient ID.
+        self.assertEqual(res.status_code, 403)
 
     def test_api_update_intake_status_valid(self):
-        res = self.client.patch("/api/intakes/2/status", json={"status": "In Progress"})
+        res = self.client.patch("/api/intakes/1/status", json={"status": "In Progress"})
         self.assertEqual(res.status_code, 200)
         data = res.get_json()
         self.assertTrue(data["success"])
         self.assertEqual(data["intake"]["intake_status"], "In Progress")
 
         # Now update to Completed
-        res2 = self.client.patch("/api/intakes/2/status", json={"status": "Completed"})
+        res2 = self.client.patch("/api/intakes/1/status", json={"status": "Completed"})
         self.assertEqual(res2.status_code, 200)
         data2 = res2.get_json()
         self.assertEqual(data2["intake"]["intake_status"], "Completed")
@@ -227,13 +277,17 @@ class TestPatientIntakeWorkflows(unittest.TestCase):
     def test_api_intake_stats(self):
         res = self.client.get("/api/intakes/stats")
         self.assertEqual(res.status_code, 200)
+
         data = res.get_json()
         self.assertTrue(data["success"])
+
         stats = data["statistics"]
-        self.assertEqual(stats["total_patients"], 2)
-        self.assertEqual(stats["total_intakes"], 2)
+
+        # Patient 1 should only see statistics for their own records
+        self.assertEqual(stats["total_patients"], 1)
+        self.assertEqual(stats["total_intakes"], 1)
         self.assertEqual(stats["completed_intakes"], 1)
-        self.assertEqual(stats["pending_intakes"], 1)
+        self.assertEqual(stats["pending_intakes"], 0)
         self.assertEqual(stats["in_progress_intakes"], 0)
 
     def test_web_form_submission_creates_patient_and_intake(self):
@@ -272,7 +326,7 @@ class TestPatientIntakeWorkflows(unittest.TestCase):
 
     def test_web_form_update_status(self):
         res = self.client.post(
-            "/patient-intake/2/status",
+            "/patient-intake/1/status",
             data={"intake_status": "Completed"},
             follow_redirects=True
         )

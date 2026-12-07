@@ -107,6 +107,28 @@ class FakeCursor:
                 and r["datetime"] == dt_str
                 and r["status"] == "scheduled"
             ]
+        elif low.startswith("select id from appointments where id = %s for update"):
+            appt_id = params[0]
+            self._results = [
+                {"id": r["id"]}
+                for r in self.store["rows"]
+                if r["id"] == appt_id
+            ]
+
+        elif low.startswith(
+            "select patient_id from appointment_owners where appointment_id = %s"
+        ):
+            if not self.store.get("owners_table_exists", True):
+                raise FakeMySQLTableMissingError()
+
+            appt_id = params[0]
+            owner = self.store["owners"].get(appt_id)
+
+            self._results = (
+                [{"patient_id": owner}]
+                if owner is not None
+                else []
+            )
         elif low.startswith("insert into appointments"):
             patient_name, clinician, dt_str, reason, status = params
             new_id = self.store["next_id"]
@@ -208,6 +230,10 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
     def setUp(self):
         app.config["TESTING"] = True
         self.client = app.test_client()
+        # Authenticate as Patient for chatbot workflow tests
+        with self.client.session_transaction() as sess:
+            sess["user_id"] = 3
+            sess["role"] = "patient"
         intake_bot._sessions.clear()
         intake_bot._intake_records.clear()
         intake_bot._next_intake_id[0] = 1
@@ -229,6 +255,22 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
             "password": password,
         })
 
+    def _set_role(self, role, user_id):
+        with self.client.session_transaction() as sess:
+            sess["user_id"] = user_id
+            sess["role"] = role
+
+    def _get_frontdesk_appointments(self):
+        self._set_role("frontdesk", 4)
+
+        response = self.client.get("/api/appointments")
+        self.assertEqual(response.status_code, 200)
+
+        appointments = response.get_json()
+
+        self._set_role("patient", 3)
+        return appointments
+
     def test_patient_dashboard_renders_both_subsystems(self):
         res = self.client.get("/patient-dashboard")
         self.assertEqual(res.status_code, 200)
@@ -242,7 +284,7 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
         sid = "test-intake-full"
 
         r1 = self.client.post("/api/bot/message", json={
-            "session_id": sid, "mode": "intake", "message": "Sarah Jenkins"
+            "session_id": sid, "mode": "intake", "message": "Elena Rostova"
         }).get_json()
         self.assertTrue(r1["valid"])
         self.assertEqual(r1["intake_summary"]["current_step"], "chief_complaint")
@@ -276,7 +318,7 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
 
         intakes = self.client.get("/api/bot/intakes").get_json()
         self.assertEqual(len(intakes), 1)
-        self.assertEqual(intakes[0]["patient_name"], "Sarah Jenkins")
+        self.assertEqual(intakes[0]["patient_name"], "Elena Rostova")
 
     def test_missing_and_unexpected_inputs_do_not_advance_step(self):
         sid = "test-validation"
@@ -358,11 +400,22 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
         self.assertIn("booking confirmed", confirm["reply"].lower())
         self.assertEqual(confirm["last_receipt"]["confirmation_code"], "CAI-8801")
 
-        # Verify Nick's GET /api/appointments returns the booking
-        nick_appts = self.client.get("/api/appointments").get_json()
+        # Verify Nick's appointment API using an authorized Front Desk account
+        self._set_role("frontdesk", 4)
+
+        nick_response = self.client.get("/api/appointments")
+        self.assertEqual(nick_response.status_code, 200)
+
+        nick_appts = nick_response.get_json()
         self.assertEqual(len(nick_appts), 1)
         self.assertEqual(nick_appts[0]["patient_name"], "Elena Rostova")
-        self.assertEqual(nick_appts[0]["datetime"], slot1.strftime("%Y-%m-%d %H:%M:%S"))
+        self.assertEqual(
+            nick_appts[0]["datetime"],
+            slot1.strftime("%Y-%m-%d %H:%M:%S")
+        )
+
+        # Switch back to Elena for chatbot operations
+        self._set_role("patient", 3)
 
         # Verify authenticated patient can see her own booking
         lookup = self.client.post("/api/bot/message", json={
@@ -374,6 +427,10 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
         # 2. Nick's Front Desk creates a second appointment for another clinician/time ->
         #    conflict check blocks double-booking that slot via chatbot
         fd_slot = _next_weekday(hour=11, minute=0, days_ahead=2)
+
+        # Front Desk creates Marcus's appointment
+        self._set_role("frontdesk", 4)
+
         fd_res = self.client.post("/api/appointments", json={
             "patient_name": "Marcus Vance",
             "clinician": "Dr. Patel",
@@ -381,6 +438,9 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
             "reason": "Cardiology follow-up",
         })
         self.assertEqual(fd_res.status_code, 201)
+
+        # Return to Elena's session for chatbot conflict testing
+        self._set_role("patient", 3)
 
         conflict_res = self.client.post("/api/bot/book", json={
             "session_id": sid,
@@ -396,15 +456,33 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
             "message": f"reschedule #1 to {slot2.strftime('%Y-%m-%dT%H:%M')}",
         }).get_json()
         self.assertIn("rescheduled", resched["reply"].lower())
-        updated = self.client.get("/api/appointments").get_json()
-        self.assertEqual(updated[0]["datetime"], slot2.strftime("%Y-%m-%d %H:%M:%S"))
+        # Verify the reschedule through Nick's Front Desk API
+        self._set_role("frontdesk", 4)
+
+        updated_response = self.client.get("/api/appointments")
+        self.assertEqual(updated_response.status_code, 200)
+
+        updated = updated_response.get_json()
+        self.assertEqual(
+            updated[0]["datetime"],
+            slot2.strftime("%Y-%m-%d %H:%M:%S")
+        )
+
+        # Switch back to Elena before testing cancellation
+        self._set_role("patient", 3)
 
         # 4. Cancel #1 via Receptionist chat -> reflected in Nick's API
         cancel = self.client.post("/api/bot/message", json={
             "session_id": sid, "message": "cancel #1"
         }).get_json()
         self.assertIn("cancelled", cancel["reply"].lower())
-        after_cancel = self.client.get("/api/appointments").get_json()
+        # Verify cancellation through Nick's Front Desk API
+        self._set_role("frontdesk", 4)
+
+        after_cancel_response = self.client.get("/api/appointments")
+        self.assertEqual(after_cancel_response.status_code, 200)
+
+        after_cancel = after_cancel_response.get_json()
         self.assertEqual(after_cancel[0]["status"], "cancelled")
 
     def test_reschedule_explicit_calendar_date_parsing_regression(self):
@@ -435,7 +513,7 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
         }).get_json()
         self.assertTrue(res["valid"])
         self.assertIn("rescheduled", res["reply"].lower())
-        appts = self.client.get("/api/appointments").get_json()
+        appts = self._get_frontdesk_appointments()
         self.assertEqual(appts[0]["datetime"], target_dt.strftime("%Y-%m-%d 10:00:00"))
 
         # Test abbreviated month + ordinal ('Dec 7th at 2:30 PM')
@@ -446,7 +524,7 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
             "message": f"Reschedule #1 to {abbrev_str}",
         }).get_json()
         self.assertTrue(res2["valid"])
-        appts2 = self.client.get("/api/appointments").get_json()
+        appts2 = self._get_frontdesk_appointments()
         self.assertEqual(appts2[0]["datetime"], target_dt2.strftime("%Y-%m-%d 14:30:00"))
 
         # Test invalid calendar date or missing date does NOT silently fall back to tomorrow
@@ -455,7 +533,7 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
             "message": "Reschedule #1 to February 30, 2027 at 10:00 AM",
         }).get_json()
         self.assertFalse(bad_res["valid"])
-        appts_after_bad = self.client.get("/api/appointments").get_json()
+        appts_after_bad = self._get_frontdesk_appointments()
         self.assertEqual(appts_after_bad[0]["datetime"], target_dt2.strftime("%Y-%m-%d 14:30:00"))
 
         no_date_res = self.client.post("/api/bot/message", json={
@@ -465,12 +543,15 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
         self.assertFalse(no_date_res["valid"])
 
     def test_anonymous_user_cannot_view_reschedule_or_cancel_by_id_regression(self):
-        """Regression test: logged-out users cannot view, reschedule, or cancel by ID—even in same session."""
+        """Unauthenticated users cannot access booking or appointment operations."""
         slot1 = _next_weekday(hour=13, minute=0, days_ahead=1)
         slot2 = _next_weekday(hour=10, minute=0, days_ahead=3)
         anon_sid = "test-anon-regression"
 
-        # Anonymous user creates #1 for John Doe
+        # Explicitly log out the patient authenticated in setUp().
+        self.client.post("/logout")
+
+        # Anonymous booking must be rejected.
         book_res = self.client.post("/api/bot/book", json={
             "session_id": anon_sid,
             "patient_name": "John Doe",
@@ -478,38 +559,33 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
             "datetime": slot1.strftime("%Y-%m-%dT%H:%M"),
             "reason": "Consultation",
         })
-        self.assertEqual(book_res.status_code, 201)
+        self.assertEqual(book_res.status_code, 401)
 
-        # Still logged out, anonymous user tries to reschedule #1, cancel #1, and check #1
-        self.client.post("/api/bot/mode", json={"session_id": anon_sid, "mode": "receptionist"})
+        # Anonymous users cannot access chatbot state or appointment operations.
+        state_res = self.client.get(
+            f"/api/bot/state?session_id={anon_sid}"
+        )
+        self.assertEqual(state_res.status_code, 401)
 
-        resched_res = self.client.post("/api/bot/message", json={
+        mode_res = self.client.post("/api/bot/mode", json={
             "session_id": anon_sid,
-            "message": f"Reschedule #1 to {slot2.strftime('%B')} {slot2.day}, {slot2.year} at 10:00 AM",
-        }).get_json()
-        self.assertTrue(resched_res["access_denied"])
-        self.assertFalse(resched_res["valid"])
-        self.assertIn("please log in", resched_res["reply"].lower())
+            "mode": "receptionist",
+        })
+        self.assertEqual(mode_res.status_code, 401)
 
-        cancel_res = self.client.post("/api/bot/message", json={
-            "session_id": anon_sid,
-            "message": "Cancel #1",
-        }).get_json()
-        self.assertTrue(cancel_res["access_denied"])
-        self.assertFalse(cancel_res["valid"])
+        for message in (
+            f"Reschedule #1 to {slot2.strftime('%B')} {slot2.day}, {slot2.year} at 10:00 AM",
+            "Cancel #1",
+            "Check #1",
+        ):
+            response = self.client.post("/api/bot/message", json={
+                "session_id": anon_sid,
+                "message": message,
+            })
+            self.assertEqual(response.status_code, 401)
 
-        lookup_res = self.client.post("/api/bot/message", json={
-            "session_id": anon_sid,
-            "message": "Check #1",
-        }).get_json()
-        self.assertTrue(lookup_res["access_denied"])
-        self.assertFalse(lookup_res["valid"])
-
-        # Verify appointment #1 in MySQL is completely unchanged
-        appts = self.client.get("/api/appointments").get_json()
-        self.assertEqual(len(appts), 1)
-        self.assertEqual(appts[0]["datetime"], slot1.strftime("%Y-%m-%d %H:%M:%S"))
-        self.assertEqual(appts[0]["status"], "scheduled")
+        # Verify no appointment was created or modified.
+        self.assertEqual(self.fake_db["rows"], [])
 
     def test_mysql_failure_never_confirms_unsaved_appointment(self):
         sid = "test-mysql-outage"
@@ -528,7 +604,7 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
             # Direct quick-book fails with 503 and returns no receipt
             book_res = self.client.post("/api/bot/book", json={
                 "session_id": sid,
-                "patient_name": "John Doe",
+                "patient_name": "Elena Rostova",
                 "clinician": "Dr. Rivera",
                 "datetime": slot.strftime("%Y-%m-%dT%H:%M"),
                 "reason": "Neurology consultation",
@@ -556,6 +632,7 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
         slot3 = _next_weekday(hour=15, minute=30, days_ahead=3)
 
         # Seed Marcus Vance (#1) externally and Elena Rostova (#2) owned by patient_id=3
+        self._set_role("frontdesk", 4)
         self.client.post("/api/appointments", json={
             "patient_name": "Marcus Vance",
             "clinician": "Dr. Chen",
@@ -570,24 +647,40 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
             "datetime": slot2.strftime("%Y-%m-%dT%H:%M"),
             "reason": "Follow-up",
         })
+        self._set_role("patient", 3)
         self.client.post("/logout")
 
         # 1. Unauthenticated session cannot view or modify Marcus Vance's (#1) or Elena's (#2)
+        # 1. Anonymous users must be denied access to appointment operations
         anon_sid = "test-anon-privacy"
-        anon_state = self.client.get(f"/api/bot/state?session_id={anon_sid}").get_json()
-        self.assertEqual(anon_state["appointments"], [])
 
-        self.client.post("/api/bot/mode", json={"session_id": anon_sid, "mode": "receptionist"})
+        anon_state = self.client.get(
+            f"/api/bot/state?session_id={anon_sid}"
+        )
+        self.assertEqual(anon_state.status_code, 401)
+
+        anon_mode = self.client.post("/api/bot/mode", json={
+            "session_id": anon_sid,
+            "mode": "receptionist",
+        })
+        self.assertEqual(anon_mode.status_code, 401)
+
         anon_lookup = self.client.post("/api/bot/message", json={
-            "session_id": anon_sid, "message": "Check #1"
-        }).get_json()
-        self.assertTrue(anon_lookup["access_denied"])
-        self.assertIn("access denied", anon_lookup["reply"].lower())
+            "session_id": anon_sid,
+            "message": "Check #1",
+        })
+        self.assertEqual(anon_lookup.status_code, 401)
 
         anon_cancel = self.client.post("/api/bot/message", json={
-            "session_id": anon_sid, "message": "cancel #1"
-        }).get_json()
-        self.assertTrue(anon_cancel["access_denied"])
+            "session_id": anon_sid,
+            "message": "Cancel #1",
+        })
+        self.assertEqual(anon_cancel.status_code, 401)
+
+        # Anonymous requests must not modify either appointment
+        self.assertEqual(len(self.fake_db["rows"]), 2)
+        self.assertEqual(self.fake_db["rows"][0]["status"], "scheduled")
+        self.assertEqual(self.fake_db["rows"][1]["status"], "scheduled")
 
         # 2. Log in as patient_demo (id=3 -> Elena Rostova)
         self._login("patient_demo", "PatientDemo123!")
@@ -628,10 +721,15 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
         self.assertEqual(elena_book_other.status_code, 403)
         self.assertTrue(elena_book_other.get_json()["access_denied"])
 
-        # Verify Marcus Vance's appointment (#1) in Nick's DB was untouched
-        appts = self.client.get("/api/appointments").get_json()
+        # Verify Marcus's appointment remains unchanged using authorized Front Desk access
+        appts = self._get_frontdesk_appointments()
+
+        self.assertEqual(appts[0]["patient_name"], "Marcus Vance")
         self.assertEqual(appts[0]["status"], "scheduled")
-        self.assertEqual(appts[0]["datetime"], slot1.strftime("%Y-%m-%d %H:%M:%S"))
+        self.assertEqual(
+            appts[0]["datetime"],
+            slot1.strftime("%Y-%m-%d %H:%M:%S")
+        )
 
         # Elena CAN reschedule and cancel her own appointment (#2)
         elena_resched_own = self.client.post("/api/bot/message", json={
@@ -654,12 +752,17 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
         slot3 = _next_weekday(hour=15, minute=0, days_ahead=3)
 
         # Appointment #1 belongs to another patient (patient_id=99) who happens to share the name 'Elena Rostova'
-        self.client.post("/api/appointments", json={
+        self._set_role("frontdesk", 4)
+
+        fd_res = self.client.post("/api/appointments", json={
             "patient_name": "Elena Rostova",
             "clinician": "Dr. Chen",
             "datetime": slot1.strftime("%Y-%m-%dT%H:%M"),
             "reason": "Other Elena visit",
         })
+        self.assertEqual(fd_res.status_code, 201)
+
+        self._set_role("patient", 3)
         self.fake_db["owners"][1] = 99
 
         # Log in as patient_demo (id=3 -> Elena Rostova) and book #2
@@ -698,23 +801,36 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
         }).get_json()
         self.assertTrue(cancel["access_denied"])
 
-        # Confirm #1 in MySQL was untouched
-        appts = self.client.get("/api/appointments").get_json()
+        # Confirm the other patient's appointment remains unchanged
+        appts = self._get_frontdesk_appointments()
+
+        self.assertEqual(appts[0]["id"], 1)
         self.assertEqual(appts[0]["status"], "scheduled")
-        self.assertEqual(appts[0]["datetime"], slot1.strftime("%Y-%m-%d %H:%M:%S"))
+        self.assertEqual(
+            appts[0]["datetime"],
+            slot1.strftime("%Y-%m-%d %H:%M:%S")
+        )
 
     def test_unowned_frontdesk_appointment_denied_until_staff_assigns_owner(self):
         """Appointments without an appointment_owners row are denied to patients (no name fallback)."""
         slot1 = _next_weekday(hour=10, minute=0, days_ahead=2)
         slot2 = _next_weekday(hour=11, minute=15, days_ahead=3)
 
-        # Created externally via Nick's Front Desk API (no appointment_owners entry)
-        self.client.post("/api/appointments", json={
+        # Front Desk creates the appointment without assigning an owner
+        self._set_role("frontdesk", 4)
+
+        fd_res = self.client.post("/api/appointments", json={
             "patient_name": "Elena Rostova",
             "clinician": "Dr. Chen",
             "datetime": slot1.strftime("%Y-%m-%dT%H:%M"),
             "reason": "Front desk booking",
         })
+
+        self.assertEqual(fd_res.status_code, 201)
+        self.assertNotIn(1, self.fake_db["owners"])
+
+        # Return to Elena's Patient account
+        self._set_role("patient", 3)
 
         # Logged in as patient_demo (id=3 -> Elena Rostova): must NOT match by name alone
         self._login("patient_demo", "PatientDemo123!")
@@ -738,13 +854,21 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
         self.assertEqual(pat_assign.status_code, 403)
 
         # Front Desk / Staff associates appointment #1 with patient_id=3
-        self._login("clinician_demo", "ClinicianDemo123!")
-        staff_assign = self.client.post("/api/bot/appointments/1/assign-owner", json={"patient_id": 3})
+        self._set_role("frontdesk", 4)
+        staff_assign = self.client.post(
+            "/api/bot/appointments/1/assign-owner",
+            json={"patient_id": 3}
+        )
+
         self.assertEqual(staff_assign.status_code, 200)
         self.assertEqual(self.fake_db["owners"][1], 3)
 
         # Now patient_demo (id=3) can view and reschedule #1
         self._login("patient_demo", "PatientDemo123!")
+        self.client.post("/api/bot/mode", json={
+            "session_id": pat_sid,
+            "mode": "receptionist",
+        })
         state_after = self.client.get(f"/api/bot/state?session_id={pat_sid}").get_json()
         self.assertEqual(len(state_after["appointments"]), 1)
         resched = self.client.post("/api/bot/message", json={
@@ -774,7 +898,7 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
         self.assertEqual(self.fake_db["rows"], [])
 
     def test_front_desk_queue_restricted_to_staff_roles(self):
-        # Seed a scheduled appointment for today in MySQL
+        # Seed a scheduled appointment for today
         today_str = datetime.now().strftime("%Y-%m-%d 10:30:00")
         self.fake_db["rows"].append({
             "id": 1,
@@ -786,51 +910,60 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
         })
         self.fake_db["next_id"] = 2
 
-        # 1. Anonymous user is blocked from Front Desk queue
-        anon_sid = "test-queue-anon"
-        self.client.post("/api/bot/mode", json={"session_id": anon_sid, "mode": "receptionist"})
-        anon_q = self.client.post("/api/bot/message", json={
-            "session_id": anon_sid, "message": "Show today's queue"
-        }).get_json()
-        self.assertTrue(anon_q["access_denied"])
-        self.assertIn("restricted to authorized clinic staff", anon_q["reply"].lower())
+        # 1. Anonymous users cannot access the Front Desk queue
+        self.client.post("/logout")
+        anon_res = self.client.get("/api/appointments/queue")
+        self.assertEqual(anon_res.status_code, 401)
 
-        # 2. Logged-in Patient is blocked from Front Desk queue
+        # 2. Patients cannot access the Front Desk queue
         self._login("patient_demo", "PatientDemo123!")
-        pat_sid = "test-queue-patient"
-        self.client.post("/api/bot/mode", json={"session_id": pat_sid, "mode": "receptionist"})
-        pat_q = self.client.post("/api/bot/message", json={
-            "session_id": pat_sid, "message": "Show today's queue"
-        }).get_json()
-        self.assertTrue(pat_q["access_denied"])
-        self.assertIn("restricted to authorized clinic staff", pat_q["reply"].lower())
 
-        # 3. Logged-in Staff (clinician_demo / admin_demo) CAN view today's Front Desk queue
-        self._login("clinician_demo", "ClinicianDemo123!")
-        staff_sid = "test-queue-staff"
-        self.client.post("/api/bot/mode", json={"session_id": staff_sid, "mode": "receptionist"})
-        staff_q = self.client.post("/api/bot/message", json={
-            "session_id": staff_sid, "message": "Show today's queue"
-        }).get_json()
-        self.assertFalse(staff_q["access_denied"])
-        self.assertTrue(staff_q["valid"])
-        self.assertIn("Sarah Jenkins", staff_q["reply"])
+        patient_res = self.client.get("/api/appointments/queue")
+        self.assertEqual(patient_res.status_code, 403)
 
-        # Matches Nick's /api/appointments/queue endpoint
-        nick_queue = self.client.get("/api/appointments/queue").get_json()
-        self.assertEqual(len(nick_queue), 1)
-        self.assertEqual(nick_queue[0]["patient_name"], "Sarah Jenkins")
+        # 3. Patients also cannot retrieve the queue through the chatbot
+        sid = "test-queue-patient"
+        self.client.post(
+            "/api/bot/mode",
+            json={"session_id": sid, "mode": "receptionist"}
+        )
+
+        response = self.client.post(
+            "/api/bot/message",
+            json={"session_id": sid, "message": "Show today's queue"}
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.get_json()["access_denied"])
+
+        # 4. Front Desk staff can access Nick's queue endpoint
+        with self.client.session_transaction() as sess:
+            sess["user_id"] = 4
+            sess["role"] = "frontdesk"
+
+        staff_res = self.client.get("/api/appointments/queue")
+        self.assertEqual(staff_res.status_code, 200)
+
+        queue = staff_res.get_json()
+        self.assertEqual(len(queue), 1)
+        self.assertEqual(queue[0]["patient_name"], "Sarah Jenkins")
 
     def test_supported_appointment_feature_questions_and_howto_safety(self):
         sid = "test-supported-queries"
         slot1 = _next_weekday(hour=15, minute=0, days_ahead=2)
 
-        # Seed one appointment so we verify how-to questions do NOT cancel it
-        self.client.post("/api/appointments", json={
+        # Create the appointment as Front Desk
+        self._set_role("frontdesk", 4)
+
+        fd_res = self.client.post("/api/appointments", json={
             "patient_name": "Sarah Jenkins",
             "clinician": "Dr. Chen",
             "datetime": slot1.strftime("%Y-%m-%dT%H:%M"),
         })
+        self.assertEqual(fd_res.status_code, 201)
+
+        # Return to Patient for chatbot testing
+        self._set_role("patient", 3)
 
         self.client.post("/api/bot/mode", json={"session_id": sid, "mode": "receptionist"})
 
@@ -849,7 +982,7 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
         self.assertIn("24 hours", howto_cancel["reply"].lower())
 
         # Ensure the existing appointment remained scheduled
-        appts = self.client.get("/api/appointments").get_json()
+        appts = self._get_frontdesk_appointments()
         self.assertEqual(appts[0]["status"], "scheduled")
 
         hours = self.client.post("/api/bot/message", json={
@@ -908,7 +1041,7 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
         sunday_dt = _next_sunday(hour=11, minute=0).strftime("%Y-%m-%dT%H:%M")
         sun_res = self.client.post("/api/bot/book", json={
             "session_id": sid,
-            "patient_name": "Sarah Jenkins",
+            "patient_name": "Elena Rostova",
             "clinician": "Dr. Chen",
             "datetime": sunday_dt,
         })
@@ -918,7 +1051,7 @@ class TestIntakeAndReceptionistBot(unittest.TestCase):
         past_dt = (datetime.now() - timedelta(days=2)).strftime("%Y-%m-%dT10:00")
         past_res = self.client.post("/api/bot/book", json={
             "session_id": sid,
-            "patient_name": "Sarah Jenkins",
+            "patient_name": "Elena Rostova",
             "clinician": "Dr. Chen",
             "datetime": past_dt,
         })
