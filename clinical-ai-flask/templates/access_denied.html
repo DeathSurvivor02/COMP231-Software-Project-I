@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Access Denied | Clinical AI</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+    <style>
+        .error-wrap {
+            max-width: 640px;
+            margin: 64px auto;
+            padding: 0 24px;
+        }
+        .error-card {
+            background: #ffffff;
+            border: 1px solid var(--border);
+            border-radius: 14px;
+            padding: 36px;
+            box-shadow: 0 6px 20px rgba(18, 38, 58, 0.06);
+        }
+        .error-card h1 {
+            font-size: 28px;
+            color: var(--navy);
+            margin: 10px 0 12px;
+        }
+        .error-card p {
+            color: var(--muted);
+            font-size: 15px;
+            line-height: 1.6;
+            margin-bottom: 24px;
+        }
+        .error-actions {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 12px;
+            align-items: center;
+        }
+        .btn-outline-link {
+            display: inline-block;
+            padding: 10px 18px;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            font-size: 14px;
+            font-weight: 700;
+            color: var(--navy);
+            text-decoration: none;
+            background: #ffffff;
+        }
+        .btn-outline-link:hover {
+            background: #f8fafc;
+        }
+    </style>
+</head>
+<body>
+    <header class="navbar">
+        <a href="{{ url_for('home') }}" class="brand">
+            <span class="brand-icon">+</span>
+            <span>Clinical<span class="brand-accent">AI</span></span>
+        </a>
+
+        <nav>
+            <a href="{{ url_for('home') }}">Home</a>
+            <a href="{{ url_for('clinician_dashboard') }}">Clinician</a>
+            <a href="{{ url_for('patient_dashboard') }}">Patient</a>
+            <a href="{{ url_for('frontdesk_dashboard') }}">Front Desk</a>
+            <a href="{{ url_for('admin_dashboard') }}">Admin</a>
+        </nav>
+
+        <div class="nav-actions">
+            {% if session.get('user_id') %}
+                <form action="{{ url_for('logout') }}" method="POST" style="display:inline;">
+                    <button type="submit" class="nav-logout-btn">Logout</button>
+                </form>
+            {% else %}
+                <a href="{{ url_for('login') }}" class="nav-login-btn">Login</a>
+            {% endif %}
+        </div>
+    </header>
+
+    <main class="error-wrap">
+        <section class="error-card">
+            <span class="eyebrow">ACCESS RESTRICTED (403)</span>
+            <h1>You do not have access to this.</h1>
+            <p>
+                Your current account role (<strong>{{ current_role or "Guest" }}</strong>) does not have permission to open this portal or resource.
+                Please return to your authorized portal or log out to switch accounts.
+            </p>
+            <div class="error-actions">
+                {% if home_portal_url %}
+                    <a href="{{ home_portal_url }}" class="primary-button">Go to My Portal</a>
+                {% endif %}
+                {% if session.get('user_id') %}
+                    <form action="{{ url_for('logout') }}" method="POST" style="display:inline;">
+                        <button type="submit" class="nav-logout-btn" style="padding: 11px 18px; font-size: 14px;">Logout &amp; Switch User</button>
+                    </form>
+                {% else %}
+                    <a href="{{ url_for('login') }}" class="primary-button">Go to Login</a>
+                {% endif %}
+                <a href="{{ url_for('home') }}" class="btn-outline-link">Back to Home</a>
+            </div>
+        </section>
+    </main>
+</body>
+</html>
