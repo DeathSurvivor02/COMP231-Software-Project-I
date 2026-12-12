@@ -52,8 +52,16 @@ class TestClinicalDocsAndRBAC(unittest.TestCase):
 
     def test_patient_cannot_access_clinician_dashboard_or_soap_apis(self):
         self._login("patient_demo", "PatientDemo123!")
-        self.assertEqual(self.client.get("/clinician-dashboard").status_code, 403)
-        self.assertEqual(self.client.get("/api/soap/list").status_code, 403)
+        dash_res = self.client.get(
+            "/clinician-dashboard",
+            headers={"Accept": "text/html"},
+        )
+        self.assertEqual(dash_res.status_code, 403)
+        self.assertIn("You do not have access to this.", dash_res.get_data(as_text=True))
+
+        api_res = self.client.get("/api/soap/list")
+        self.assertEqual(api_res.status_code, 403)
+        self.assertEqual(api_res.get_json()["error"], "Access denied")
         self.assertEqual(self.client.post("/api/soap/generate", json={"transcript": "cough"}).status_code, 403)
         self.assertEqual(self.client.post("/api/soap/update", json={"note_id": "X"}).status_code, 403)
         self.assertEqual(self.client.post("/api/soap/finalize", json={"note_id": "X"}).status_code, 403)

@@ -6,7 +6,7 @@
 # ============================================================
 
 from functools import wraps
-from flask import session, redirect, url_for, jsonify, request
+from flask import session, redirect, url_for, jsonify, request, render_template
 from werkzeug.security import generate_password_hash, check_password_hash
 
 
@@ -100,10 +100,26 @@ def role_required(*allowed_roles):
 
             if user["role"] not in allowed_roles:
 
-                return jsonify({
-                    "error": "Access denied",
-                    "message": "You do not have permission."
-                }), 403
+                if request.path.startswith("/api/") or request.is_json or (
+                    request.accept_mimetypes.accept_json and not request.accept_mimetypes.accept_html
+                ):
+                    return jsonify({
+                        "error": "Access denied",
+                        "message": "You do not have permission."
+                    }), 403
+
+                portal_map = {
+                    ROLE_ADMIN: "admin_dashboard",
+                    ROLE_CLINICIAN: "clinician_dashboard",
+                    ROLE_PATIENT: "patient_dashboard",
+                    ROLE_FRONTDESK: "frontdesk_dashboard",
+                }
+                endpoint = portal_map.get(user["role"], "home")
+                return render_template(
+                    "access_denied.html",
+                    current_role=user["role"].title(),
+                    home_portal_url=url_for(endpoint),
+                ), 403
 
             return function(*args, **kwargs)
 

@@ -23,11 +23,16 @@
 
             </div>
 
-            <a href="{{ url_for('patient_dashboard') }}" class="button button-outline">
+            <div style="display:flex; gap:10px; align-items:center;">
+                <a href="{{ url_for('patient_dashboard') }}" class="button button-outline">
 
-                Back to Dashboard
+                    Back to Dashboard
 
-            </a>
+                </a>
+                <form action="{{ url_for('logout') }}" method="POST" style="display:inline;">
+                    <button type="submit" class="nav-logout-btn">Logout</button>
+                </form>
+            </div>
 
         </section>
 
